@@ -359,6 +359,7 @@ class _DurableResultQueue(asyncio.Queue[PlatformOwnedTaskExecution | PlatformOwn
         super().put_nowait(item)
 
 
+_WORK_REQUEST_INTERVAL_SECONDS = 10.0
 _ATTEMPT_CONTACT_INTERVAL_SECONDS = 30.0
 
 
@@ -419,6 +420,8 @@ class PlatformWorkWorker:
         self._scoreable_execution_request_task: asyncio.Task[tuple[PlatformOwnedTaskExecution, ...]] | None = None
         self._work_poll_lock = asyncio.Lock()
         self._last_work_poll = monotonic_clock()
+        self._next_task_request_at = self._last_work_poll
+        self._next_scoring_request_at = self._last_work_poll
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -550,7 +553,7 @@ class PlatformWorkWorker:
                 return
             self._durability_failed = False
         self._consume_completed_scoreable_execution_request()
-        if self._scoreable_execution_request_task is None:
+        if self._scoreable_execution_request_task is None and self._monotonic_clock() >= self._next_scoring_request_at:
             self._start_scoreable_execution_request()
         refilled_artifact_ids = self._consume_completed_work_request()
         self._request_idle_artifact_groups_close(refilled_artifact_ids)
@@ -559,10 +562,13 @@ class PlatformWorkWorker:
             return
         if not self._can_request_platform_work():
             return
+        if self._monotonic_clock() < self._next_task_request_at:
+            return
         if self._work_request_task is None and not self._work_poll_lock.locked():
             self._start_work_request()
 
     def _start_work_request(self) -> None:
+        self._next_task_request_at = self._monotonic_clock() + _WORK_REQUEST_INTERVAL_SECONDS
         active_attempts = self._active_attempts()
         self._work_request_task = asyncio.create_task(
             self._request_platform_work(active_attempts, target_concurrency=self._target_concurrency),
@@ -613,6 +619,7 @@ class PlatformWorkWorker:
         remaining_slots = self._remaining_scoring_slots()
         if remaining_slots <= 0:
             return
+        self._next_scoring_request_at = self._monotonic_clock() + _WORK_REQUEST_INTERVAL_SECONDS
         self._scoreable_execution_request_task = asyncio.create_task(
             self._request_scoreable_executions(limit=remaining_slots),
             name="validator-platform-scoreable-execution-request",

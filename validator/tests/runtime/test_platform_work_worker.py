@@ -151,6 +151,42 @@ def _mark_scoring_result_pending_submission(
     worker._scoring_models_for_results_pending_submission[platform_work_worker_module._result_identity(result)] = model
 
 
+async def test_empty_task_and_scoring_polls_wait_ten_seconds() -> None:
+    clock = _MonotonicClock()
+    task_polls = []
+    scoring_polls = []
+
+    class Platform:
+        async def request_miner_task_work(self, **kwargs):
+            task_polls.append(clock())
+            return ()
+
+        def request_scoreable_miner_task_work_executions(self, **kwargs):
+            scoring_polls.append(clock())
+            return ()
+
+    async def unexpected_score(execution):
+        raise AssertionError("empty poll scheduled scoring")
+
+    worker = PlatformWorkWorker(
+        platform=Platform(),  # type: ignore[arg-type]
+        execute_artifact_assignments=_unexpected_execute_artifact_assignments,
+        scoring_slot_config=_single_model_scoring_config(),
+        score_execution_by_model=_score_execution_by_model(unexpected_score),
+        target_concurrency=1,
+        max_active_artifacts=1,
+        monotonic_clock=clock,
+    )
+    for elapsed in (0, 1, 8, 1):
+        clock.advance(elapsed)
+        await worker.run_once()
+        await _wait_for_work_request_done(worker)
+        await _wait_for_scoreable_request_done(worker)
+
+    assert task_polls == [0, 10]
+    assert scoring_polls == [0, 10]
+
+
 async def test_platform_work_worker_offloads_result_pending_submission(monkeypatch: pytest.MonkeyPatch) -> None:
     """Protect the FastAPI event loop from blocking platform result submission."""
 
@@ -1417,11 +1453,11 @@ async def test_worker_polls_platform_with_unstarted_admission_waiter() -> None:
     worker = PlatformWorkWorker(
         platform=_Platform(),  # type: ignore[arg-type]
         execute_artifact_assignments=_unexpected_execute_artifact_assignments,
+        monotonic_clock=group.monotonic_clock,
         target_concurrency=2,
         max_active_artifacts=1,
     )
     worker._active_artifacts[(batch_id, artifact.artifact_id)] = group
-    worker._monotonic_clock = group.monotonic_clock
     await worker.run_once()
     assert worker._work_request_task is not None
     await worker._work_request_task
@@ -1633,14 +1669,16 @@ async def test_worker_keeps_same_artifact_assignments_separate_across_batches() 
         started_batches.append(claimed.assignment.batch_id)
         await close_requested.wait()
 
+    clock = _MonotonicClock()
     worker = PlatformWorkWorker(
-        platform=_Platform(),  # type: ignore[arg-type]
+        monotonic_clock=clock,        platform=_Platform(),  # type: ignore[arg-type]
         execute_artifact_assignments=idle_executor,
         target_concurrency=2,
         max_active_artifacts=2,
     )
     await _run_once_and_consume_platform_work(worker)
     await asyncio.sleep(0)
+    clock.advance(10)
     await _run_once_and_consume_platform_work(worker)
     await asyncio.sleep(0)
 
@@ -2193,8 +2231,9 @@ async def test_completed_chunk_rotates_while_another_artifact_is_slow():
         else:
             await close_requested.wait()
 
+    clock = _MonotonicClock()
     worker = PlatformWorkWorker(
-        platform=Platform(),
+        monotonic_clock=clock,        platform=Platform(),
         execute_artifact_assignments=execute,
         target_concurrency=30,
         max_active_artifacts=10,
@@ -2214,6 +2253,7 @@ async def test_completed_chunk_rotates_while_another_artifact_is_slow():
         retiring = worker._active_artifacts[(batch_id, artifacts[1].artifact_id)]
         finish_cleanup.set()
         await asyncio.wait_for(retiring.task, 1)
+        clock.advance(10)
         await _run_once_and_consume_platform_work(worker)
         await asyncio.wait_for(started[artifacts[-1].artifact_id].wait(), 1)
         assert worker._active_artifact_capacity_count() == 10
