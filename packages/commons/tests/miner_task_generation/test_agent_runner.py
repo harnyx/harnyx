@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from google.auth import exceptions as google_auth_errors
-from public.packages.commons.tests.miner_task_generation.test_candidate_pipeline import draft
+from public.packages.commons.tests.miner_task_generation.candidate_fixtures import draft
 
 from harnyx_commons.domain.miner_task import ReferenceAnswer
 from harnyx_commons.llm.schema import LlmChoice, LlmChoiceMessage, LlmMessageContentPart, LlmResponse, LlmUsage
@@ -463,7 +463,7 @@ async def test_assessment_cancellation_during_recovery_preserves_completed_recei
 
 async def test_pipeline_recovers_both_assessments_and_reference_without_replaying_solvers():
     """Each output owner gets its own correction streak while completed research stays frozen."""
-    from public.packages.commons.tests.miner_task_generation.test_candidate_pipeline import FakeAuthor, run
+    from public.packages.commons.tests.miner_task_generation.candidate_fixtures import FakeAuthor, run
 
     from harnyx_commons.miner_task_generation.contracts import AgentResult
 

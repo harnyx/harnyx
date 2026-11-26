@@ -17,13 +17,13 @@ from harnyx_commons.sandbox.docker import DockerSandboxManager
 from harnyx_commons.sandbox.options import SandboxOptions
 from harnyx_validator.application.dto.evaluation import MinerTaskWorkAssignment, ScriptArtifactSpec
 from harnyx_validator.application.scheduler import EvaluationScheduler, SchedulerConfig
-from validator.tests.application.test_evaluation_runner import _AssignedWork, _successful_execution, _successful_outcome
 from validator.tests.application.test_scheduler import (
     DummyEvaluationRecordStore,
     DummyProgressRecorder,
     DummyReceiptLog,
     _task,
 )
+from validator.tests.fixtures.evaluation_runner import _AssignedWork, _successful_execution, _successful_outcome
 from validator.tests.fixtures.subtensor import FakeSubtensorClient
 
 pytestmark = [pytest.mark.anyio("asyncio"), pytest.mark.integration]

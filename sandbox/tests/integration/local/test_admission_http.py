@@ -27,7 +27,7 @@ from harnyx_validator.application.evaluate_task_run import TaskRunOrchestrator
 from harnyx_validator.application.scheduler import SchedulerConfig
 from harnyx_validator.application.services import evaluation_runner as runner_module
 from harnyx_validator.runtime.platform_work_worker import _ArtifactGroupState, _AssignedArtifactGroup
-from validator.tests.application.test_evaluation_runner import _assigned_task_test_context, _successful_execution
+from validator.tests.fixtures.evaluation_runner import _assigned_task_test_context, _successful_execution
 
 pytestmark = [pytest.mark.anyio("asyncio"), pytest.mark.integration, pytest.mark.local_integration]
 _ASSIGNMENT_TOKEN = "test-assignment"  # noqa: S105 - fixed test-only assignment credential

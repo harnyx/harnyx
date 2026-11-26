@@ -1726,7 +1726,7 @@ async def test_worker_collects_all_results_before_clearing_closed_artifact_group
 async def test_same_batch_artifact_accepts_new_work_after_monitor_shutdown(tmp_path) -> None:
     """Retain a closing group until teardown, then accept later work without replaying results."""
     from harnyx_miner_sdk.sandbox_protocol import SandboxResourceStatus
-    from validator.tests.application.test_evaluation_runner import (
+    from validator.tests.fixtures.evaluation_runner import (
         _AdmittingSandbox,
         _assigned_task_test_context,
         _successful_execution,

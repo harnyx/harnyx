@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from public.packages.commons.tests.miner_task_generation.test_candidate_pipeline import (
+from public.packages.commons.tests.miner_task_generation.candidate_fixtures import (
     FakeAuthor,
     FakeRunner,
     reference,

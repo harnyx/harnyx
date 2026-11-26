@@ -414,7 +414,7 @@ async def test_scheduler_runs_multiple_platform_assignments_in_one_artifact_sand
     def orchestrator_factory(_client: object):
         class StubOrchestrator:
             async def execute(self, request, **_kwargs):
-                from .test_evaluation_runner import _successful_execution
+                from ..fixtures.evaluation_runner import _successful_execution
 
                 return _successful_execution(request)
 
@@ -803,7 +803,7 @@ async def test_scheduler_assigned_results_survive_teardown_and_activity_failures
     def orchestrator_factory(_client: object):
         class StubOrchestrator:
             async def execute(self, request, **_kwargs):
-                from .test_evaluation_runner import _successful_execution
+                from ..fixtures.evaluation_runner import _successful_execution
 
                 return _successful_execution(request)
 

@@ -1,7 +1,7 @@
 """The actual policy and renderer must produce a canonical task without extra construction models."""
 
 import pytest
-from public.packages.commons.tests.miner_task_generation.test_candidate_pipeline import FakeAuthor, FakeRunner
+from public.packages.commons.tests.miner_task_generation.candidate_fixtures import FakeAuthor, FakeRunner
 from public.packages.commons.tests.miner_task_generation.test_dataset_builder import request
 
 from harnyx_commons.miner_task_generation import MinerTaskDatasetBuilder

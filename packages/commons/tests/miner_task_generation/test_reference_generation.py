@@ -3,7 +3,7 @@
 import socket
 
 import pytest
-from public.packages.commons.tests.miner_task_generation.test_candidate_pipeline import author_reference, draft
+from public.packages.commons.tests.miner_task_generation.candidate_fixtures import author_reference, draft
 
 from harnyx_commons.miner_task_generation.contracts import ReferenceValidationError
 from harnyx_commons.miner_task_generation.reference_generation import render_author_reference
