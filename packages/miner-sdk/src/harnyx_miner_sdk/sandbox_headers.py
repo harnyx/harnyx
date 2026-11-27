@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+WORKSPACE_RELEASED_HEADER = "x-harnyx-workspace-released"
 EXECUTION_COMPLETED_HEADER = "x-harnyx-execution-completed-at"
 SESSION_ID_HEADER = "x-session-id"
 HOST_CONTAINER_URL_HEADER = "x-host-container-url"

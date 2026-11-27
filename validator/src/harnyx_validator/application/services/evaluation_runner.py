@@ -657,6 +657,8 @@ class EvaluationRunner:
         orchestrator: TaskRunOrchestrator,
         sandbox_client: SandboxClient,
         sandbox_identifier: str | None = None,
+        prepare_inputs: Callable[[MinerTaskWorkAssignment], Awaitable[str]] | None = None,
+        release_inputs: Callable[[str, str], None] | None = None,
     ) -> QueueStopReason:
         """Finish owned work while keeping cleanup retirement distinct from positive OOM."""
         active: dict[asyncio.Task[_AssignedAttemptRunOutcome], _ActiveAssignedTask] = {}
@@ -710,7 +712,9 @@ class EvaluationRunner:
                 claimed=claimed,
             )
             execution_task = asyncio.create_task(
-                self._run_admitted_assignment(lifecycle, orchestrator=orchestrator, sandbox_client=sandbox_client)
+                self._run_admitted_assignment(lifecycle, orchestrator=orchestrator, sandbox_client=sandbox_client,
+                                              prepare_inputs=prepare_inputs, release_inputs=release_inputs,
+                                              sandbox_identifier=sandbox_identifier)
             )
             active[execution_task] = _ActiveAssignedTask(
                 assignment=assignment,
@@ -963,9 +967,32 @@ class EvaluationRunner:
         *,
         orchestrator: TaskRunOrchestrator,
         sandbox_client: SandboxClient,
+        prepare_inputs: Callable[[MinerTaskWorkAssignment], Awaitable[str]] | None = None,
+        release_inputs: Callable[[str, str], None] | None = None,
+        sandbox_identifier: str | None = None,
     ) -> _AssignedAttemptRunOutcome:
         claimed = lifecycle.claimed
+        workspace = None
+
+        def start_timed_out() -> _AssignedAttemptRunOutcome:
+            result = task_start_timeout_result(claimed.assignment, self._clock())
+            published = claimed.fail_before_start(result)
+            return _AssignedAttemptRunOutcome(
+                result_to_queue=result if published else None, result_already_queued=published
+            )
+
         try:
+            if prepare_inputs is not None:
+                wait = asyncio.timeout(claimed.remaining_dispatch_seconds())
+                try:
+                    async with wait:
+                        workspace = await prepare_inputs(claimed.assignment)
+                except TimeoutError:
+                    if wait.expired():
+                        return start_timed_out()
+                    raise
+            if claimed.assignment.load_inputs is not None and workspace is None:
+                raise RuntimeError("competition inputs require a prepared workspace")
             for _ in range(TASK_START_WAIT_ATTEMPTS):
                 admission_wait = asyncio.timeout(min(claimed.remaining_dispatch_seconds(), TASK_START_WAIT_SECONDS))
                 try:
@@ -975,6 +1002,7 @@ class EvaluationRunner:
                                 async with sandbox_client.admission(
                                     self._config.execution_limit_for(claimed.assignment.task),
                                     claimed.assignment.assignment_token,
+                                    **({"workspace_id": workspace} if workspace is not None else {}),
                                 ) as admission:
                                     lifecycle.admission = admission
                                     if not claimed.is_live() or sandbox_client.draining:
@@ -1003,11 +1031,7 @@ class EvaluationRunner:
                     return _AssignedAttemptRunOutcome()
                 if not claimed.is_live():
                     break
-            result = task_start_timeout_result(claimed.assignment, self._clock())
-            published = claimed.fail_before_start(result)
-            return _AssignedAttemptRunOutcome(
-                result_to_queue=result if published else None, result_already_queued=published
-            )
+            return start_timed_out()
         except Exception as exc:
             if sandbox_client.draining:
                 return _AssignedAttemptRunOutcome()
@@ -1017,7 +1041,17 @@ class EvaluationRunner:
                 result_to_queue=result if published else None, result_already_queued=published
             )
         finally:
-            claimed.release_to_queue_if_live()
+            try:
+                if workspace and sandbox_identifier and release_inputs and (
+                    lifecycle.issued is None or sandbox_client.consume_workspace_release(workspace)
+                ):
+                    await asyncio.to_thread(release_inputs, sandbox_identifier, workspace)
+            except Exception:
+                logger.exception(
+                    "input cleanup deferred until sandbox reclaim", extra={"sandbox_id": sandbox_identifier},
+                )
+            finally:
+                claimed.release_to_queue_if_live()
 
     async def _run_assigned_attempt(
         self,

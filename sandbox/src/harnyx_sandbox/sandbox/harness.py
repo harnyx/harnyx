@@ -25,7 +25,11 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from harnyx_miner_sdk._internal.tool_invoker import ToolInvoker
 from harnyx_miner_sdk.context import ContextSnapshot
-from harnyx_miner_sdk.sandbox_headers import EXECUTION_COMPLETED_HEADER, read_session_id_header
+from harnyx_miner_sdk.sandbox_headers import (
+    EXECUTION_COMPLETED_HEADER,
+    WORKSPACE_RELEASED_HEADER,
+    read_session_id_header,
+)
 from harnyx_miner_sdk.sandbox_protocol import (
     EVALUATION_RESOURCE_POLICY_ENV,
     SANDBOX_OOM_AFFECTED,
@@ -258,13 +262,17 @@ class ExecutionCompletion:
     """Write-once terminal observation owned by the trusted supervisor."""
 
     completed_at: datetime | None = None
+    released_workspace: str | None = None
 
     def seal(self) -> None:
         if self.completed_at is None:
             self.completed_at = datetime.now(UTC)
 
     def headers(self) -> dict[str, str]:
-        return {} if self.completed_at is None else {EXECUTION_COMPLETED_HEADER: self.completed_at.isoformat()}
+        headers = {} if self.completed_at is None else {EXECUTION_COMPLETED_HEADER: self.completed_at.isoformat()}
+        if self.released_workspace is not None:
+            headers[WORKSPACE_RELEASED_HEADER] = self.released_workspace
+        return headers
 
 
 async def _settle_completed_query_calls(calls: set[asyncio.Task[None]]) -> None:
@@ -724,6 +732,7 @@ class SandboxHarness:
         self._check_accepting()
         self._check_resources()
         admission = SandboxAdmission(
+            workspace_id=request.workspace_id,
             reservation_id=uuid4().hex,
             generation=compiler.generation,
             deadline_monotonic_ns=start + int(request.limit_seconds * 1_000_000_000),
@@ -826,6 +835,7 @@ class SandboxHarness:
         finally:
             if cleanup_confirmed and item.cleanup_confirmed:
                 self._release_slot(admission)
+                completion.released_workspace = admission.workspace_id
             if task is not None:
                 self._invocations.discard(task)
 
@@ -858,7 +868,7 @@ class SandboxHarness:
             result_received = False
             workspace: str | None = None
             try:
-                workspace = self._prepare_workspace()
+                workspace = self._prepare_workspace(admission)
                 for pipe, stream in ((stdout, "stdout"), (stderr, "stderr")):
                     outputs.append(
                         asyncio.create_task(
@@ -1036,7 +1046,11 @@ class SandboxHarness:
                         raise
                     logger.exception("preserving received OOM-drain result while retaining worker cleanup ownership")
 
-    def _prepare_workspace(self) -> str | None:
+    def _prepare_workspace(self, admission: SandboxAdmission) -> str | None:
+        if os.path.ismount("/sandbox/problem-inputs"):
+            if self._workspaces is None or admission.workspace_id is None:
+                raise RuntimeError("missing prepared competition workspace")
+            return self._workspaces.prepared(admission.workspace_id)
         return self._workspaces.prepare() if self._workspaces is not None else None
 
     async def _stop_query_child(self, compiler: _Compiler, key: str, workspace: str | None) -> None:

@@ -526,20 +526,19 @@ def test_build_state_prunes_stale_run_progress_dirs(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("has_platform_client", [False, True])
-async def test_build_runtime_preserves_existing_execution_without_storage(
+async def test_build_runtime_recovers_artifact_storage_before_work_admission(
     has_platform_client: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Storage inspection must not be a prerequisite for ordinary work admission."""
+    """Recover the shared artifact storage pool before admitting any miner work."""
 
     class FakeSandboxManager:
         def __init__(self) -> None:
             self.cleanup_calls: list[dict[str, object]] = []
 
-        def cleanup_stale_sandbox_containers(self, *, labels, name_prefix):
-            self.cleanup_calls.append({"labels": dict(labels), "name_prefix": name_prefix})
-            return True
+        def recover(self, *, sandbox_labels, sandbox_name_prefix):
+            self.cleanup_calls.append({"labels": dict(sandbox_labels), "name_prefix": sandbox_name_prefix})
 
     from unittest.mock import Mock
 
@@ -593,8 +592,12 @@ async def test_build_runtime_preserves_existing_execution_without_storage(
         "_build_http_dependencies",
         lambda **_kwargs: (lambda: object(), lambda: object(), status_provider, object()),
     )
-    monkeypatch.setattr(bootstrap, "create_sandbox_manager", lambda **_kwargs: manager)
-    monkeypatch.setattr(bootstrap, "inspect_current_validator_runtime", Mock(side_effect=RuntimeError("no loop")))
+    docker = object()
+    identity = object()
+    create_storage = Mock(return_value=manager)
+    monkeypatch.setattr(bootstrap, "create_sandbox_manager", lambda **_kwargs: docker)
+    monkeypatch.setattr(bootstrap, "inspect_current_validator_runtime", lambda: identity)
+    monkeypatch.setattr(bootstrap, "ArtifactStorageSandboxManager", create_storage)
     settings = Settings.model_construct(
         validator_state_dir=tmp_path,
         artifact_iops=64, artifact_io_mib_per_second=8,
@@ -603,6 +606,8 @@ async def test_build_runtime_preserves_existing_execution_without_storage(
 
     runtime = bootstrap.build_runtime(settings)
     try:
+        create_storage.assert_called_once_with(docker, identity, state_dir=Path(bootstrap.DEFAULT_STATE_DIR), iops=64,
+                                               bytes_per_second=8 * 1024**2)
         assert runtime.sandbox_manager is manager
         assert (runtime.rating_competition_worker is not None) is has_platform_client
         assert status_provider.rating_worker_readiness() is False
@@ -865,6 +870,7 @@ async def test_close_runtime_resources_closes_llm_provider_registry() -> None:
     llm_provider_registry = _Closable()
     blocking_executor = _ShutdownSpyExecutor()
     runtime = SimpleNamespace(
+        sandbox_manager=SimpleNamespace(close=lambda: None),
         batch_blocking_executor=blocking_executor,
         search_client=None,
         llm_provider_registry=llm_provider_registry,
@@ -883,6 +889,7 @@ async def test_close_runtime_resources_closes_registry_once() -> None:
     llm_provider_registry = _CountingClosable()
     blocking_executor = _ShutdownSpyExecutor()
     runtime = SimpleNamespace(
+        sandbox_manager=SimpleNamespace(close=lambda: None),
         batch_blocking_executor=blocking_executor,
         search_client=None,
         llm_provider_registry=llm_provider_registry,
@@ -901,6 +908,7 @@ async def test_close_runtime_resources_closes_platform_tool_proxy_client_once() 
     closable = _CountingClosable()
     blocking_executor = _ShutdownSpyExecutor()
     runtime = SimpleNamespace(
+        sandbox_manager=SimpleNamespace(close=lambda: None),
         batch_blocking_executor=blocking_executor,
         search_client=None,
         llm_provider_registry=closable,

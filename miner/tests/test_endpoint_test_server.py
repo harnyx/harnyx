@@ -77,7 +77,8 @@ async def test_cached_eligibility_admits_new_assignments_but_expired_lookup_fail
         assert refresh.await_count == 2
 
 
-async def test_injected_answerer_reuses_structured_answer_for_continuation_and_lost_ack():
+@pytest.mark.parametrize("attached", [False, True])
+async def test_injected_answerer_reuses_structured_answer_for_continuation_and_lost_ack(attached, monkeypatch):
     platform, miner, second_validator = (bt.Keypair.create_from_uri(uri) for uri in ("//Alice", "//Bob", "//Charlie"))
     query = Query(text="Return null", output_schema={"type": "null"})
     original = _assignment(miner)
@@ -97,6 +98,13 @@ async def test_injected_answerer_reuses_structured_answer_for_continuation_and_l
         signature_hex=platform.sign(delegation_signing_bytes(authority)).hex(),
     )
     continuation = authority.assignment(query, delegation)
+    if attached:
+        access = {
+            "input_manifest_url": assignment.search_url.removesuffix("/search") + "/input-manifest",
+            "input_manifest_sha256": "a" * 64,
+        }
+        assignment = assignment.model_copy(update={**access, "input_manifest_token": "b" * 64})
+        continuation = continuation.model_copy(update={**access, "input_manifest_token": "c" * 64})
     state = EndpointTestServerState()
     started, release = asyncio.Event(), asyncio.Event()
     invocations, delivered = [], []
@@ -106,6 +114,19 @@ async def test_injected_answerer_reuses_structured_answer_for_continuation_and_l
         started.set()
         await release.wait()
         return Response(output=None)
+
+    async def input_answerer(received, reader):
+        result = await answerer(received)
+        seen = []
+
+        def manifest(request):
+            seen.append(request.headers["Authorization"])
+            return httpx.Response(403)
+
+        monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(manifest))
+        assert "error" in json.loads(await reader.call("list_inputs", {"cursor": 0}))
+        assert seen == ["Bearer " + "c" * 64]
+        return result
 
     async def transport(request):
         delivered.append((str(request.url), request.content, request.headers.get(ENDPOINT_CALLBACK_CONTEXT_HEADER)))
@@ -121,6 +142,7 @@ async def test_injected_answerer_reuses_structured_answer_for_continuation_and_l
             endpoint_url="https://miner.example",
             state=state,
             answerer=answerer,
+            input_answerer=input_answerer,
             client=outbound,
         )
         async with (
@@ -132,6 +154,19 @@ async def test_injected_answerer_reuses_structured_answer_for_continuation_and_l
             await started.wait()
             await _accept(client, platform, assignment)
             await _accept(client, second_validator, continuation)
+            if attached:
+                path = "/v1/endpoint-assignments"
+                for update, status in [
+                    ({"input_manifest_sha256": "d" * 64}, 409),
+                    ({"input_manifest_url": "https://foreign.example/input-manifest"}, 422),
+                ]:
+                    body = continuation.model_copy(update=update).model_dump_json().encode()
+                    rejected = await client.post(
+                        path,
+                        content=body,
+                        headers={"Authorization": _authorization(second_validator, "POST", path, body)},
+                    )
+                    assert rejected.status_code == status
             release.set()
             await asyncio.gather(*tuple(app.state.endpoint_background_tasks))
             assert invocations == [assignment]

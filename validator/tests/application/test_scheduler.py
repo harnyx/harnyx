@@ -1120,3 +1120,45 @@ async def test_docker_operation_remains_owned_through_cancel_or_shutdown(monkeyp
     finally:
         release.set()
         await asyncio.gather(invocation, return_exceptions=True)
+
+
+async def test_cancelled_preparation_drains_cleanup_off_loop_and_preserves_cancellation():
+    import threading
+    from unittest.mock import Mock
+
+    manager = Mock()
+    scheduler = Mock(_sandboxes=manager)
+    prepare_entered = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    finish_cleanup = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+
+    def prepare(identifier, files, stopped):
+        loop.call_soon_threadsafe(prepare_entered.set)
+        assert stopped.wait(2)
+        return "workspace"
+
+    def release(identifier, workspace):
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(cleanup_entered.set)
+        assert finish_cleanup.wait(2)
+        raise OSError("unavailable")
+
+    manager.prepare_inputs.side_effect = prepare
+    manager.release_inputs.side_effect = release
+    prepare_task = EvaluationScheduler._input_preparation(scheduler, SandboxDeployment(client=Mock(), identifier="id"))
+    assert prepare_task is not None
+    running = asyncio.create_task(prepare_task(Mock(load_inputs=None)))
+    await asyncio.wait_for(prepare_entered.wait(), 2)
+    running.cancel("original cancellation")
+    try:
+        await asyncio.wait_for(cleanup_entered.wait(), 2)
+        running.cancel("second cancellation")
+        await asyncio.sleep(0)
+        assert not running.done()
+    finally:
+        finish_cleanup.set()
+    with pytest.raises(asyncio.CancelledError, match="original cancellation"):
+        await running
+    manager.release_inputs.assert_called_once_with("id", "workspace")

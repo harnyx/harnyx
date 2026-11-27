@@ -59,3 +59,27 @@ def test_authority_keeps_endpoint_and_search_urls_https_only_with_http_callback(
         insecure = payload | {field: "http://internal.example/path"}
         with pytest.raises(ValidationError, match="execution URLs must be HTTPS"):
             EndpointAuthority.model_validate(insecure, strict=True)
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_signed_authority_passes_optional_manifest_to_miner_wire_body(attached: bool) -> None:
+    assignment_id = uuid4()
+    payload, query = _authority_payload(f"https://validator.example/validator/endpoint-assignments/{assignment_id}/callback")
+    now = datetime.now(UTC)
+    payload.update(assignment_id=assignment_id, started_at=now, deadline_at=now + timedelta(seconds=30))
+    fields = {"input_manifest_url": "https://platform.example/files", "input_manifest_token": "2" * 64,
+              "input_manifest_sha256": "1" * 64}
+    if attached:
+        payload["input_manifest_sha256"] = fields["input_manifest_sha256"]
+    authority = EndpointAuthority.model_validate(payload, strict=True)
+    delegation = EndpointDelegation(
+        platform_hotkey="platform", body_utf8=authority.model_dump_json(), signature_hex="a" * 128
+    )
+    url = fields["input_manifest_url"] if attached else None
+    outgoing = authority.assignment(query, delegation, url, fields["input_manifest_token"] if attached else None)
+    assert "input_manifest_url" not in delegation.body_utf8
+    for name, value in fields.items():
+        if attached:
+            assert f'"{name}":"{value}"' in outgoing.model_dump_json()
+        else:
+            assert name not in outgoing.model_dump_json()

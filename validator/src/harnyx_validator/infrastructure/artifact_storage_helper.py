@@ -187,7 +187,7 @@ class DiskPool:
             os.fsync(fd)
         finally:
             os.close(fd)
-        _run("mkfs.ext4", "-q", "-F", "-m", "0", "-E", "nodiscard,root_owner=1000:1000", str(image))
+        _run("mkfs.ext4", "-q", "-F", "-m", "0", "-E", "nodiscard,root_owner=0:0,root_perms=1777", str(image))
         control = os.open("/dev/loop-control", os.O_RDWR)
         try:
             for _ in range(16):
@@ -402,6 +402,17 @@ def verify_io_limits(number: int, iops: int, bps: int, root: Path = Path("/sys/f
 if __name__ == "__main__":
     if sys.argv[1:] and sys.argv[1] == "serve":
         serve(int(sys.argv[2]) if len(sys.argv) == 3 else IMAGE_BYTES)
+    elif sys.argv[1:] and sys.argv[1] == "workspace":
+        import re
+
+        workspace_key, input_key = sys.argv[2:]
+        if not re.fullmatch(r"[0-9a-f]{32}", workspace_key) or not re.fullmatch(r"tmp[a-z0-9_]+", input_key):
+            raise ValueError("invalid workspace identifier")
+        workspace = Path("/queries") / workspace_key
+        workspace.mkdir(mode=0o700)
+        (workspace / "input").symlink_to(Path("/sandbox/problem-inputs") / input_key)
+        # Only the root-owned entry is protected; the miner owns its output files.
+        workspace.chmod(0o1777)
     elif sys.argv[1:] and sys.argv[1] == "probe":
         verify_io_limits(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
         probe = Path("/probe/check")

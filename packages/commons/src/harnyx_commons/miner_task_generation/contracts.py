@@ -6,10 +6,10 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from harnyx_commons.application.miner_response_hydration import MAX_CITATION_REFS
 from harnyx_commons.domain.miner_task import AnswerCitation, MinerTask, ReferenceAnswer
@@ -17,6 +17,7 @@ from harnyx_commons.domain.shared_config import COMMONS_STRICT_CONFIG
 from harnyx_commons.domain.tool_usage import ToolUsageSummary
 from harnyx_commons.domain.tool_usage_accounting import known_zero_actual_cost_tool_usage
 from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment
+from harnyx_commons.miner_task_generation.input_buffers import CandidateInputBuffers
 from harnyx_commons.provider_evidence import ProviderEvidence
 
 StageName = Literal["question_generation"]
@@ -160,6 +161,7 @@ class AgentResult(BaseModel):
 class CandidateSession:
     task_id: str
     effective_date: date
+    input_buffers: CandidateInputBuffers | None = field(default=None, repr=False, kw_only=True)
     cycle: int = 0
     attempt: int = 0
     mode: ResponseMode = "plain_text"
@@ -299,6 +301,9 @@ class ConstructionAuthorPort(Protocol):
 class FinalizedTask(BaseModel):
     model_config = COMMONS_STRICT_CONFIG
     task: MinerTask
+    inputs: tuple[tuple[Annotated[str, StringConstraints(strip_whitespace=False)], bytes], ...] = Field(
+        default=(), exclude=True, repr=False
+    )
     tool_usage: ToolUsageSummary = Field(default_factory=ToolUsageSummary.zero)
     stage_summaries: tuple[GenerationStageSummary, ...] = ()
     generation_metadata: GenerationCheckpoint | None = None

@@ -5,6 +5,7 @@ Generated from FastAPI OpenAPI.
 ## Domains
 - [endpoint-assignments](#endpoint-assignments)
   - [POST /v1/endpoint-assignments/{assignment_id}/failure](#endpoint-post-v1-endpoint-assignments-assignment_id-failure)
+  - [GET /v1/endpoint-assignments/{assignment_id}/input-manifest](#endpoint-get-v1-endpoint-assignments-assignment_id-input-manifest)
   - [POST /v1/endpoint-assignments/{assignment_id}/report](#endpoint-post-v1-endpoint-assignments-assignment_id-report)
   - [POST /v1/endpoint-assignments/{assignment_id}/saved](#endpoint-post-v1-endpoint-assignments-assignment_id-saved)
   - [POST /v1/endpoint-assignments/{assignment_id}/search](#endpoint-post-v1-endpoint-assignments-assignment_id-search)
@@ -22,6 +23,7 @@ Generated from FastAPI OpenAPI.
   - [GET /v1/miner-task-batches/{batch_id}/artifacts/{artifact_id}](#endpoint-get-v1-miner-task-batches-batch_id-artifacts-artifact_id)
 - [miner-task-work](#miner-task-work)
   - [POST /v2/miner-task-work/executions](#endpoint-post-v2-miner-task-work-executions)
+  - [GET /v2/miner-task-work/input-manifests/{task_id}](#endpoint-get-v2-miner-task-work-input-manifests-task_id)
   - [POST /v2/miner-task-work/results](#endpoint-post-v2-miner-task-work-results)
   - [POST /v2/miner-task-work/scoreable-executions](#endpoint-post-v2-miner-task-work-scoreable-executions)
   - [POST /v2/miner-task-work/tasks](#endpoint-post-v2-miner-task-work-tasks)
@@ -134,6 +136,47 @@ Body: `object`
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
 | `detail` |  |  | req | `string` |
+
+
+#### input-manifest
+
+<a id="endpoint-get-v1-endpoint-assignments-assignment_id-input-manifest"></a>
+##### GET /v1/endpoint-assignments/{assignment_id}/input-manifest
+
+Input Manifest
+
+**Auth**: InputManifestBearer
+
+**Parameters**
+| Param | In | Req | Notes |
+| --- | --- | --- | --- |
+| `assignment_id` | path | req | `string` (format: uuid) |
+
+**Responses**
+`200` Files and assignment-scoped S3 GET URLs.
+Content-Type: `application/json`
+Body: [EndpointInputManifest](#model-endpointinputmanifest)
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `files` |  |  | req | array[[CompetitionInputDownload](#model-competitioninputdownload)] |
+|  | `download_url` |  | req | `string` |
+|  | `filename` |  | req | `string` |
+|  | `sha256` |  | req | `string` |
+|  | `size_bytes` |  | req | `integer` |
+
+`422` Validation Error
+Content-Type: `application/json`
+Body: [HTTPValidationError](#model-httpvalidationerror)
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `detail` |  |  | opt | array[[ValidationError](#model-validationerror)] |
+|  | `ctx` |  | opt | `object` |
+|  | `input` |  | opt | `object` |
+|  | `loc` |  | req | array[anyOf: `string` OR `integer`] |
+|  | `msg` |  | req | `string` |
+|  | `type` |  | req | `string` |
 
 
 #### report
@@ -259,6 +302,8 @@ Body: [EndpointAssignmentSnapshot](#model-endpointassignmentsnapshot)
 |  |  | `body_utf8` | req | `string` |
 |  |  | `platform_hotkey` | req | `string` |
 |  |  | `signature_hex` | req | `string` |
+|  | `input_manifest_token` |  | opt | `string` (nullable) |
+|  | `input_manifest_url` |  | opt | `string` (nullable) |
 |  | `query` |  | req | [Query](#model-query) |
 |  |  | `fast` | opt | `boolean` (default: False) |
 |  |  | `output_schema` | opt | [JsonObject-Input](#model-jsonobject-input) (nullable) |
@@ -449,6 +494,8 @@ Body: [EndpointExecutionWork](#model-endpointexecutionwork)
 |  | `body_utf8` |  | req | `string` |
 |  | `platform_hotkey` |  | req | `string` |
 |  | `signature_hex` |  | req | `string` |
+| `input_manifest_token` |  |  | opt | `string` (nullable) |
+| `input_manifest_url` |  |  | opt | `string` (nullable) |
 | `query` |  |  | req | [Query](#model-query) |
 |  | `fast` |  | opt | `boolean` (default: False) |
 |  | `output_schema` |  | opt | [JsonObject-Input](#model-jsonobject-input) (nullable) |
@@ -1037,6 +1084,43 @@ Body: [HTTPValidationError](#model-httpvalidationerror)
 |  | `type` |  | req | `string` |
 
 
+### input-manifests
+
+#### {task_id}
+
+<a id="endpoint-get-v2-miner-task-work-input-manifests-task_id"></a>
+##### GET /v2/miner-task-work/input-manifests/{task_id}
+
+Input Manifest
+
+**Auth**: InputManifestBearer
+
+**Parameters**
+| Param | In | Req | Notes |
+| --- | --- | --- | --- |
+| `task_id` | path | req | `string` (format: uuid) |
+
+**Responses**
+`200` One JSON file record per line (filename, size_bytes, sha256, download_url), followed by a final record containing count.
+Content-Type: `application/x-ndjson`
+Body: `string`
+
+(no documented fields)
+
+`422` Validation Error
+Content-Type: `application/json`
+Body: [HTTPValidationError](#model-httpvalidationerror)
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `detail` |  |  | opt | array[[ValidationError](#model-validationerror)] |
+|  | `ctx` |  | opt | `object` |
+|  | `input` |  | opt | `object` |
+|  | `loc` |  | req | array[anyOf: `string` OR `integer`] |
+|  | `msg` |  | req | `string` |
+|  | `type` |  | req | `string` |
+
+
 ### results
 
 <a id="endpoint-post-v2-miner-task-work-results"></a>
@@ -1267,6 +1351,7 @@ Body: [MinerTaskWorkTasksResponse](#model-minertaskworktasksresponse)
 |  | `assignment_token` |  | req | `string` |
 |  | `attempt_number` |  | req | `integer` |
 |  | `batch_id` |  | req | `string` (format: uuid) |
+|  | `input_manifest_grant` |  | opt | `string` (nullable) |
 |  | `max_attempts` |  | req | `integer` |
 |  | `task` |  | req | [MinerTaskExecutionInput](#model-minertaskexecutioninput) |
 |  |  | `budget_usd` | opt | `number` (default: 0.5) |
@@ -2296,6 +2381,57 @@ Body: [StatusResponse](#model-statusresponse)
 
 </details>
 
+<a id="model-competitioninputdownload"></a>
+### Model: CompetitionInputDownload
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `download_url` |  |  | req | `string` |
+| `filename` |  |  | req | `string` |
+| `sha256` |  |  | req | `string` |
+| `size_bytes` |  |  | req | `integer` |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "download_url": {
+      "minLength": 1,
+      "title": "Download Url",
+      "type": "string"
+    },
+    "filename": {
+      "title": "Filename",
+      "type": "string"
+    },
+    "sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    },
+    "size_bytes": {
+      "maximum": 1073741824.0,
+      "minimum": 0.0,
+      "title": "Size Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "filename",
+    "size_bytes",
+    "sha256",
+    "download_url"
+  ],
+  "title": "CompetitionInputDownload",
+  "type": "object"
+}
+```
+
+</details>
+
 <a id="model-createbatchacceptedresponse"></a>
 ### Model: CreateBatchAcceptedResponse
 
@@ -2694,6 +2830,8 @@ Body: [StatusResponse](#model-statusresponse)
 |  |  | `body_utf8` | req | `string` |
 |  |  | `platform_hotkey` | req | `string` |
 |  |  | `signature_hex` | req | `string` |
+|  | `input_manifest_token` |  | opt | `string` (nullable) |
+|  | `input_manifest_url` |  | opt | `string` (nullable) |
 |  | `query` |  | req | [Query](#model-query) |
 |  |  | `fast` | opt | `boolean` (default: False) |
 |  |  | `output_schema` | opt | [JsonObject-Input](#model-jsonobject-input) (nullable) |
@@ -2848,6 +2986,8 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `body_utf8` |  | req | `string` |
 |  | `platform_hotkey` |  | req | `string` |
 |  | `signature_hex` |  | req | `string` |
+| `input_manifest_token` |  |  | opt | `string` (nullable) |
+| `input_manifest_url` |  |  | opt | `string` (nullable) |
 | `query` |  |  | req | [Query](#model-query) |
 |  | `fast` |  | opt | `boolean` (default: False) |
 |  | `output_schema` |  | opt | [JsonObject-Input](#model-jsonobject-input) (nullable) |
@@ -2862,6 +3002,30 @@ Body: [StatusResponse](#model-statusresponse)
   "properties": {
     "delegation": {
       "$ref": "#/components/schemas/EndpointDelegation"
+    },
+    "input_manifest_token": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Input Manifest Token"
+    },
+    "input_manifest_url": {
+      "anyOf": [
+        {
+          "maxLength": 2000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Input Manifest Url"
     },
     "query": {
       "$ref": "#/components/schemas/Query"
@@ -3001,6 +3165,41 @@ Body: [StatusResponse](#model-statusresponse)
     "signature_hex"
   ],
   "title": "EndpointDelegation",
+  "type": "object"
+}
+```
+
+</details>
+
+<a id="model-endpointinputmanifest"></a>
+### Model: EndpointInputManifest
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `files` |  |  | req | array[[CompetitionInputDownload](#model-competitioninputdownload)] |
+|  | `download_url` |  | req | `string` |
+|  | `filename` |  | req | `string` |
+|  | `sha256` |  | req | `string` |
+|  | `size_bytes` |  | req | `integer` |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "properties": {
+    "files": {
+      "items": {
+        "$ref": "#/components/schemas/CompetitionInputDownload"
+      },
+      "title": "Files",
+      "type": "array"
+    }
+  },
+  "required": [
+    "files"
+  ],
+  "title": "EndpointInputManifest",
   "type": "object"
 }
 ```
@@ -6623,6 +6822,7 @@ Body: [StatusResponse](#model-statusresponse)
 | `assignment_token` |  |  | req | `string` |
 | `attempt_number` |  |  | req | `integer` |
 | `batch_id` |  |  | req | `string` (format: uuid) |
+| `input_manifest_grant` |  |  | opt | `string` (nullable) |
 | `max_attempts` |  |  | req | `integer` |
 | `task` |  |  | req | [MinerTaskExecutionInput](#model-minertaskexecutioninput) |
 |  | `budget_usd` |  | opt | `number` (default: 0.5) |
@@ -6657,6 +6857,17 @@ Body: [StatusResponse](#model-statusresponse)
       "format": "uuid",
       "title": "Batch Id",
       "type": "string"
+    },
+    "input_manifest_grant": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Input Manifest Grant"
     },
     "max_attempts": {
       "minimum": 1.0,
@@ -7857,6 +8068,7 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `assignment_token` |  | req | `string` |
 |  | `attempt_number` |  | req | `integer` |
 |  | `batch_id` |  | req | `string` (format: uuid) |
+|  | `input_manifest_grant` |  | opt | `string` (nullable) |
 |  | `max_attempts` |  | req | `integer` |
 |  | `task` |  | req | [MinerTaskExecutionInput](#model-minertaskexecutioninput) |
 |  |  | `budget_usd` | opt | `number` (default: 0.5) |

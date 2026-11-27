@@ -24,6 +24,7 @@ from harnyx_commons.bittensor import VerificationError, build_canonical_request,
 from harnyx_commons.config.platform_api import PlatformApiSettings
 from harnyx_commons.config.subtensor import SubtensorSettings
 from harnyx_commons.endpoint_execution import ENDPOINT_REPORT_FORWARDING_ALLOWANCE
+from harnyx_miner.endpoint_inputs import EndpointInputs
 from harnyx_miner.tooling import require_tooling_url
 from harnyx_miner.validator_eligibility import ValidatorEligibility
 from harnyx_miner_sdk.endpoint_protocol import (
@@ -77,6 +78,7 @@ async def _read_bounded_body(request: Request, *, max_bytes: int = _MAX_ASSIGNME
 class EndpointTestServerState:
     signers: dict[UUID, set[str]] = field(default_factory=dict, repr=False)
     assignments: dict[UUID, EndpointAssignment] = field(default_factory=dict, repr=False)
+    input_readers: dict[UUID, EndpointInputs] = field(default_factory=dict, repr=False)
     statuses: dict[UUID, EndpointMinerStatus] = field(default_factory=dict, repr=False)
     callbacks: dict[UUID, EndpointCallback] = field(default_factory=dict, repr=False)
     callback_attempts: dict[UUID, int] = field(default_factory=dict)
@@ -92,6 +94,7 @@ class EndpointTestServerState:
             task.cancel()
         self.active_tasks.clear()
         self.assignments.clear()
+        self.input_readers.clear()
         self.signers.clear()
         self.statuses.clear()
         self.callbacks.clear()
@@ -123,6 +126,26 @@ async def _require_eligible(validator_eligibility: Callable[[str], Awaitable[boo
         raise HTTPException(status_code=403, detail="validator requires subnet registration and permit")
 
 
+def _check_assignment_identity(
+    existing: EndpointAssignment | None,
+    assignment: EndpointAssignment,
+    platform_base_url: str | None,
+    *,
+    reads_inputs: bool,
+) -> None:
+    excluded = {"callback_url", "callback_context"}
+    if reads_inputs and assignment.input_manifest_url is not None:
+        try:
+            require_tooling_url(
+                assignment.input_manifest_url, assignment.assignment_id, platform_base_url, "input-manifest"
+            )
+        except (ValueError, httpx.InvalidURL):
+            raise HTTPException(status_code=422, detail="invalid assignment manifest route") from None
+        excluded.update(("input_manifest_url", "input_manifest_token"))
+    if existing is not None and existing.model_dump(exclude=excluded) != assignment.model_dump(exclude=excluded):
+        raise HTTPException(status_code=409, detail="assignment identity conflicts")
+
+
 def create_endpoint_test_app(
     *,
     validator_eligibility: Callable[[str], Awaitable[bool]],
@@ -137,6 +160,7 @@ def create_endpoint_test_app(
     callback_retry_max_seconds: float = 10,
     callback_attempt_timeout_seconds: float = 5,
     answerer: Callable[[EndpointAssignment], Awaitable[Response]] | None = None,
+    input_answerer: Callable[[EndpointAssignment, EndpointInputs], Awaitable[Response]] | None = None,
 ) -> FastAPI:
     """Build a registerable endpoint; provider inputs enable its search/callback loop."""
 
@@ -189,6 +213,7 @@ def create_endpoint_test_app(
                 operation = "callback delivery" if identity in server_state.callbacks else "search"
                 logger.warning("endpoint %s failed", operation, extra={"assignment_id": str(identity)})
             if server_state.active_tasks.get(identity) is done:
+                server_state.input_readers.pop(identity, None)
                 server_state.active_tasks.pop(identity)
                 if identity not in server_state.callbacks:
                     server_state.statuses.pop(identity, None)
@@ -258,10 +283,7 @@ def create_endpoint_test_app(
             await _require_eligible(validator_eligibility, signer)
         # Recheck and retain atomically after remote I/O; no await in this state transition.
         existing = server_state.assignments.get(assignment.assignment_id)
-        if existing is not None and existing.model_dump(
-            exclude={"callback_url", "callback_context"}
-        ) != assignment.model_dump(exclude={"callback_url", "callback_context"}):
-            raise HTTPException(status_code=409, detail="assignment identity conflicts")
+        _check_assignment_identity(existing, assignment, platform_base_url, reads_inputs=input_answerer is not None)
         # Do not let another signed request replace an already retained callback's context.
         destinations = server_state.destinations.get(assignment.assignment_id, {})
         destination = destinations.get(assignment.callback_url)
@@ -274,9 +296,21 @@ def create_endpoint_test_app(
             server_state.statuses[assignment.assignment_id] = EndpointMinerStatus.RUNNING
         server_state.signers.setdefault(assignment.assignment_id, set()).add(signer)
         server_state.destinations.setdefault(assignment.assignment_id, {})[assignment.callback_url] = assignment
+        active_answerer = answerer
+        if input_answerer is not None and assignment.input_manifest_url is not None:
+            if existing is None:
+                reader = EndpointInputs(assignment, platform_base_url)
+                server_state.input_readers[assignment.assignment_id] = reader
+
+                async def answer_with_inputs(item: EndpointAssignment) -> Response:
+                    return await input_answerer(item, reader)
+
+                active_answerer = answer_with_inputs
+            elif active_reader := server_state.input_readers.get(assignment.assignment_id):
+                active_reader.refresh(assignment)
         if assignment.assignment_id in server_state.callbacks:
             schedule_delivery(assignment)
-        if existing is None and (answerer is not None or (provider is not None and provider_key is not None)):
+        if existing is None and (active_answerer is not None or (provider is not None and provider_key is not None)):
             schedule(
                 assignment,
                 lambda: _execute_assignment(
@@ -290,7 +324,7 @@ def create_endpoint_test_app(
                     callback_retry_seconds=callback_retry_seconds,
                     callback_retry_max_seconds=callback_retry_max_seconds,
                     callback_attempt_timeout_seconds=callback_attempt_timeout_seconds,
-                    answerer=answerer,
+                    answerer=active_answerer,
                 ),
             )
         return _signed_json(

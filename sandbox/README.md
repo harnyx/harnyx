@@ -103,7 +103,7 @@ Worker signal syscalls are restricted to the worker's own PID/thread. Process-gr
 
 ## Temporary query files
 
-Current validators run a background storage compatibility probe only; miner containers retain their read-only filesystem. The workspace implementation below is available when a launcher explicitly mounts storage at `/sandbox/queries`, but is not enabled for miner evaluations in this rollout.
+For every competition script, the validator mounts the artifact’s loop-backed filesystem at `/sandbox/queries`. Each invocation gets a fresh working directory on that filesystem. Competition assignments expose their verified original files in the read-only `input/` entry before the script module loads. Empty assignments receive an empty directory. Input bytes reside outside the artifact’s temporary disk budget. The sandbox root remains read-only.
 
 With a shared, disk-image-backed 3 GiB filesystem mounted at `/sandbox/queries`, each query worker enters a unique writable directory there before miner module code runs. Relative file operations and Python `tempfile` use that directory; the supervisor and other workers keep their own cwd. Both evaluation resource mode and the launcher-provided mount are required. Without a mount, the supervisor does not prepare query directories.
 

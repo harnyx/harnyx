@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from enum import StrEnum
 from typing import Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
+from harnyx_commons.domain.competition_input import CompetitionInputDownload
 from harnyx_commons.domain.miner_task import (
     EvaluationTrace,
     MinerTask,
@@ -134,6 +137,10 @@ class MinerTaskWorkAssignment(BaseModel):
     attempt_number: int = Field(ge=1)
     max_attempts: int = Field(ge=1)
     assignment_token: str = Field(min_length=1)
+
+    load_inputs: SkipJsonSchema[Callable[[], Awaitable[tuple[CompetitionInputDownload, ...]]] | None] = Field(
+        default=None, exclude=True, repr=False
+    )
 
     @model_validator(mode="after")
     def _validate_attempt_budget(self) -> MinerTaskWorkAssignment:

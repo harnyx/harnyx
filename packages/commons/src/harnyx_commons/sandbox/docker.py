@@ -49,6 +49,7 @@ from harnyx_commons.sandbox.options import (
     BlockIOLimits,
     SandboxOptions,
 )
+from harnyx_miner_sdk.sandbox_headers import WORKSPACE_RELEASED_HEADER
 from harnyx_miner_sdk.sandbox_protocol import (
     EVALUATION_RESOURCE_POLICY_ENV,
     SANDBOX_OOM_AFFECTED,
@@ -200,6 +201,7 @@ class HttpSandboxClient(SandboxClient):
         self._observe_resources: Callable[[], bool | None] | None = None
         self._close_observer: Callable[[], None] | None = None
         self._oom_seen = False
+        self._released_workspaces: set[str] = set()
         self._cleanup_retirement_required = False
         self._external_available = True
         self._control_token = control_token
@@ -295,9 +297,15 @@ class HttpSandboxClient(SandboxClient):
         if host_container_url is not None:
             self._host_container_url = host_container_url
 
+    def consume_workspace_release(self, workspace_id: str) -> bool:
+        if workspace_id not in self._released_workspaces:
+            return False
+        self._released_workspaces.remove(workspace_id)
+        return True
+
     @asynccontextmanager
     async def admission(
-        self, limit_seconds: float, token: str, *, include_wait_in_budget: bool = False
+        self, limit_seconds: float, token: str, *, include_wait_in_budget: bool = False, workspace_id: str | None = None
     ) -> AsyncIterator[SandboxAdmission]:
         headers = {
             self._token_header: token,
@@ -307,7 +315,8 @@ class HttpSandboxClient(SandboxClient):
         try:
             response = await self._post_with_connect_retry(
                 "/admission",
-                json={"limit_seconds": limit_seconds, "include_wait_in_budget": include_wait_in_budget},
+                json={"limit_seconds": limit_seconds, "include_wait_in_budget": include_wait_in_budget,
+                      **({"workspace_id": workspace_id} if workspace_id is not None else {})},
                 headers=headers,
                 timeout=None,
             )
@@ -491,6 +500,8 @@ class HttpSandboxClient(SandboxClient):
                 limit_seconds=time_budget.limit_seconds,
                 admission=admission,
             )
+            if admission.workspace_id and response.headers.get(WORKSPACE_RELEASED_HEADER) == admission.workspace_id:
+                self._released_workspaces.add(admission.workspace_id)
             completed_at = parse_execution_completion(response.headers)
             if entrypoint == "query" and completed_at is None:
                 raise SandboxResponseProcessingError("sandbox omitted trusted query completion")

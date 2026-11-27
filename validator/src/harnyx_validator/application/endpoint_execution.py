@@ -200,7 +200,9 @@ class ValidatorEndpointExecution:
             attempt = await self.miner.send_assignment(
                 endpoint_url=authority.endpoint_url,
                 expected_hotkey=authority.miner_hotkey,
-                assignment=authority.assignment(item.work.query, item.work.delegation),
+                assignment=authority.assignment(
+                    item.work.query, item.work.delegation, item.work.input_manifest_url, item.work.input_manifest_token,
+                ),
                 stop_at=asyncio.get_running_loop().time() + min(10.0, remaining),
             )
             item.attempted_at = attempt.attempted_at
@@ -251,7 +253,10 @@ class ValidatorEndpointExecution:
                         attempt = await self.miner.send_assignment(
                             endpoint_url=authority.endpoint_url,
                             expected_hotkey=authority.miner_hotkey,
-                            assignment=authority.assignment(item.work.query, item.work.delegation),
+                            assignment=authority.assignment(
+                                item.work.query, item.work.delegation, item.work.input_manifest_url,
+                                item.work.input_manifest_token,
+                            ),
                             stop_at=asyncio.get_running_loop().time() + min(10.0, remaining),
                         )
                         admission_confirmed = attempt.admission_confirmed

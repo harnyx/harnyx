@@ -42,6 +42,7 @@ class EndpointAuthority(BaseModel):
     endpoint_url: str = Field(min_length=1, max_length=2000)
     callback_url: str = Field(min_length=1, max_length=2000)
     search_url: str = Field(min_length=1, max_length=2000)
+    input_manifest_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None)
     first_scheduled_at: AwareDatetime
     execution_timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
     attempt_number: int = Field(ge=1)
@@ -80,6 +81,8 @@ class EndpointAuthority(BaseModel):
         self,
         query: Query,
         delegation: EndpointDelegation,
+        input_manifest_url: str | None = None,
+        input_manifest_token: str | None = None,
     ) -> EndpointAssignment:
         if self.deadline_at is None or query_digest(query) != self.query_digest:
             raise ValueError("assignment requires persisted timing and matching query")
@@ -89,6 +92,9 @@ class EndpointAuthority(BaseModel):
                 "query": query,
                 "query_digest": self.query_digest,
                 "expected_hotkey": self.miner_hotkey,
+                "input_manifest_url": input_manifest_url,
+                "input_manifest_token": input_manifest_token,
+                "input_manifest_sha256": self.input_manifest_sha256,
                 "callback_url": self.callback_url,
                 "search_url": self.search_url,
                 "endpoint_url": self.endpoint_url,
@@ -134,6 +140,10 @@ class EndpointExecutionWork(BaseModel):
     model_config = _STRICT
     query: Query
     delegation: EndpointDelegation
+    input_manifest_url: str | None = Field(default=None, max_length=2000, repr=False, exclude_if=lambda v: v is None)
+    input_manifest_token: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", repr=False, exclude_if=lambda v: v is None
+    )
 
 
 class EndpointProgress(BaseModel):

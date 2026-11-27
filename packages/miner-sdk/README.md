@@ -16,6 +16,10 @@ This package is imported by **your miner agent script**.
 
 All models reject extra fields. Callback URLs may use HTTP or HTTPS and must have valid URL syntax and a host; malformed destinations are rejected before miner intake retains them. Platform permits HTTP callbacks only when its existing deployment environment is exact lowercase `staging`; validators verify the signed assignment and pass its callback address through unchanged. Endpoint and search URLs remain HTTPS-only. Validators and miners sign the exact HTTP method, path, and raw body with their Bittensor hotkeys using `harnyx_commons.bittensor.build_canonical_request`. Miners authenticate the requesting validator using its signature, subnet registration and validator permit; Platform authorization is not required. A callback must reuse every answer binding from the assignment and echo supplied `callback_context` unchanged in `X-Harnyx-Callback-Context`, without interpreting it. Context is optional, limited to 24,000 printable ASCII characters, and cannot contain control characters or leading/trailing whitespace. Empty context is valid and differs from an omitted header. Our Platform-coordinated validator uses its existing encoded Platform-signed assignment document as context; independent validators can omit it or supply their own handler context. Status requests require only the validator signature. Complete answers must reach an authorized validator before the original deadline; validators have 60 additional seconds to forward that original receive event to Platform. Already-saved results remain recoverable afterward. Its citations may reference only successful Platform search receipts created by that assignment.
 
+An assignment with competition inputs includes `input_manifest_url`, `input_manifest_token` and `input_manifest_sha256`. GET the supplied Platform URL with `Authorization: Bearer <input_manifest_token>` before the assignment expires. The JSON response contains a `files` array. Each entry has a UTF-8 basename (`filename`), `size_bytes`, lowercase hex `sha256` and a signed S3 `download_url`. Use each S3 URL directly, send the Platform token only to Platform, and verify the downloaded bytes. All three assignment fields are omitted for problems without files.
+
+The manifest digest covers compact UTF-8 JSON rows `[filename,size_bytes,sha256]` inside one outer array, sorted by UTF-8 filename bytes. Use literal Unicode and no trailing newline. For example, `[["자료",3,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]]` hashes to `b1d97ea7aea9d2c6766d8749f7babf79ae0d3a8178d114381c20b5d68c3811df`. Reissued download URLs do not change that digest or the original deadline.
+
 Assignment acknowledgement and status replies must be uncompressed and fit within 8 KiB. Validators request `Accept-Encoding: identity` and accept an absent `Content-Encoding` header or `identity`; they reject other encodings before reading or decoding the body. A rejected acknowledgement leaves delivery uncertain, and a rejected status reply is unavailable for recovery polling. This restriction does not change callback acceptance or provider-search response handling.
 
 Search requires a nonempty `X-Provider-Api-Key` header; missing or empty values return HTTP 401. Choose a `receipt_id` of 1–256 characters without NUL (`U+0000`). Platform rejects invalid IDs with HTTP 422 before reserving or executing a search and preserves accepted IDs exactly.
@@ -928,6 +932,13 @@ Omit `thinking` to use provider defaults. `effort` accepts `"low"`, `"medium"`, 
 
 See [`../../miner/README.md`](../../miner/README.md) for the end-to-end miner workflow (Write -> Test -> Submit).
 
+
+## Research Task input files
+
+In a Research Task, the script can use `Path("input").iterdir()` to list this
+request's files and `Path("input/sample.png").read_bytes()` to read an attached
+file. Files retain their original names and bytes. The directory is read-only
+and exists even on requests without attachments. Module-level code can read it.
 
 ## Image inputs
 

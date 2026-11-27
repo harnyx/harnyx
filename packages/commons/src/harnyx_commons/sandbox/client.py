@@ -88,7 +88,12 @@ class SandboxClient(Protocol):
     ) -> None:
         raise RuntimeError("sandbox client does not support evaluation resource control")
 
-    def admission(self, limit_seconds: float, token: str) -> AbstractAsyncContextManager[SandboxAdmission]:
+    def consume_workspace_release(self, workspace_id: str) -> bool:
+        return False
+
+    def admission(
+        self, limit_seconds: float, token: str, *, workspace_id: str | None = None,
+    ) -> AbstractAsyncContextManager[SandboxAdmission]:
         """Reserve execution before creating a host tool session."""
         ...
 

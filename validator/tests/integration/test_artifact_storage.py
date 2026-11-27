@@ -197,3 +197,67 @@ async def test_background_probe_reports_real_cleanup(artifact_storage_manager, m
                    "-c", "test -z \"$(find /check -name '*.img' -o -name '*.node' -o -name 'slot-*')\"")
     finally:
         owner._run("volume", "rm", probe._backing)
+
+
+async def test_competition_input_is_immutable_and_scoped_through_refill(
+    sandbox_launcher, artifact_storage_manager, monkeypatch,
+):
+    import hashlib
+    import tempfile
+    from pathlib import Path
+
+    import httpx
+
+    from harnyx_commons.domain.competition_input import CompetitionInputDownload
+
+    source = b"""
+from pathlib import Path
+from harnyx_miner_sdk.decorators import entrypoint
+
+contents = {p.name: p.read_bytes().hex() for p in Path('input').iterdir()}
+Path('result.txt').write_text('writable')
+@entrypoint('storage')
+async def storage(request: dict[str, object]) -> dict[str, object]:
+    try:
+        Path('input').rename('other-input')
+        return {'protected': False}
+    except PermissionError:
+        return {'protected': True, 'files': contents, 'output': Path('result.txt').read_text()}
+"""
+    data = {"a": b"\x00\xff", "b": b"\xab\x00"}
+    original = httpx.HTTPTransport.handle_request
+
+    def fetch(transport, request):
+        if request.url.host == "fixture.invalid":
+            return httpx.Response(200, stream=httpx.ByteStream(data[request.url.path[1:]]))
+        return original(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", fetch)
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+        root = Path(temp)
+        monkeypatch.setenv("STATE_VOLUME_NAME", str(root))
+        monkeypatch.setattr(artifact_storage_manager, "_state_dir", root)
+        deployment = sandbox_launcher(
+            "validator.tests.integration.test_artifact_storage", source=source, evaluation_policy=True,
+        )
+
+        async def run(key):
+            files = () if key is None else (CompetitionInputDownload(
+                filename="sample.bin", size_bytes=len(data[key]), sha256=hashlib.sha256(data[key]).hexdigest(),
+                download_url=f"https://fixture.invalid/{key}",
+            ),)
+            workspace = await asyncio.to_thread(artifact_storage_manager.prepare_inputs, deployment.identifier, files)
+            token = uuid4().hex
+            async with deployment.client.admission(120, token, workspace_id=workspace) as admission:
+                body = await deployment.client.invoke(
+                    "storage", payload={}, context={"time_budget": {"limit_seconds": 120.0}},
+                    token=token, session_id=uuid4(), admission=admission,
+                )
+            assert deployment.client.consume_workspace_release(workspace)
+            artifact_storage_manager.release_inputs(deployment.identifier, workspace)
+            assert body == {"protected": True, "files": {} if key is None else {"sample.bin": data[key].hex()},
+                            "output": "writable"}
+
+        await asyncio.gather(run("a"), run("b"))
+        await run(None)
+        assert not list(root.glob("competition-inputs/*/*"))

@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from threading import Event
 from typing import TypeVar, cast
 from uuid import UUID, uuid4
 
@@ -24,6 +25,7 @@ from harnyx_commons.domain.miner_task import (
 from harnyx_commons.sandbox.client import SandboxClient
 from harnyx_commons.sandbox.manager import SandboxDeployment, SandboxManager, SandboxStartError
 from harnyx_commons.sandbox.options import SandboxOptions
+from harnyx_commons.task_ownership import wait_for_owned_task
 from harnyx_commons.tools.session_lifetime import tool_session_ttl_for_execution_limit
 from harnyx_validator.application.assigned_work import AssignedArtifactWork, QueueStopReason
 from harnyx_validator.application.dto.evaluation import (
@@ -135,6 +137,41 @@ class EvaluationScheduler:
             progress=progress,
             platform_tool_proxy_scopes=platform_tool_proxy_scopes,
         )
+
+    def _input_preparation(
+        self, deployment: SandboxDeployment,
+    ) -> Callable[[MinerTaskWorkAssignment], Awaitable[str]] | None:
+        prepare = getattr(self._sandboxes, "prepare_inputs", None)
+        release = getattr(self._sandboxes, "release_inputs", None)
+        if prepare is None or release is None:
+            return None
+
+        async def prepare_task(assignment: MinerTaskWorkAssignment) -> str:
+            if not deployment.identifier:
+                raise RuntimeError("missing competition sandbox identity")
+            files = await assignment.load_inputs() if assignment.load_inputs is not None else ()
+            stopped = Event()
+            operation = asyncio.create_task(
+                asyncio.to_thread(prepare, deployment.identifier, files, stopped)
+            )
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                stopped.set()
+                await wait_for_owned_task(operation)
+                if not operation.cancelled() and operation.exception() is None:
+                    cleanup = asyncio.create_task(asyncio.to_thread(release, deployment.identifier, operation.result()))
+                    await wait_for_owned_task(cleanup)
+                    try:
+                        cleanup.result()
+                    except Exception:
+                        logger.exception(
+                            "cancelled input cleanup deferred until sandbox reclaim",
+                            extra={"sandbox_id": deployment.identifier},
+                        )
+                raise
+
+        return prepare_task
 
     async def run_assigned_task(
         self,
@@ -264,6 +301,8 @@ class EvaluationScheduler:
                     orchestrator=orchestrator,
                     sandbox_client=deployment.client,
                     sandbox_identifier=deployment.identifier,
+                    prepare_inputs=self._input_preparation(deployment),
+                    release_inputs=getattr(self._sandboxes, "release_inputs", None),
                 )
                 if stop_reason is not QueueStopReason.OOM_DRAINED:
                     break

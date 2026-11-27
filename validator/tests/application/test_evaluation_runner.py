@@ -5790,7 +5790,7 @@ async def test_task_start_wait_advances_only_after_window_expiry(
 
 
 @pytest.mark.parametrize("fast", (False, True))
-@pytest.mark.parametrize("finish", ("admitted", "expired", "cancelled"))
+@pytest.mark.parametrize("finish", ("admitted", "expired", "cancelled", "preparation_expired"))
 async def test_capacity_wait_is_independent_of_execution_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast: bool, finish: str
 ) -> None:
@@ -5822,7 +5822,7 @@ async def test_capacity_wait_is_independent_of_execution_budget(
         assignment_records={},
         starting_records={},
         monotonic_clock=time.monotonic,
-        dispatch_start_lease_seconds=0.25 if finish == "expired" else 6.0,
+        dispatch_start_lease_seconds=0.25 if finish in {"expired", "preparation_expired"} else 6.0,
     )
     group.put_nowait(assignment)
     group.mark_dispatch_ready()
@@ -5867,6 +5867,10 @@ async def test_capacity_wait_is_independent_of_execution_budget(
             await asyncio.sleep(0.4)
             return _successful_execution(request)
 
+    async def slow_preparation(assignment):
+        await asyncio.Event().wait()
+        raise AssertionError("expired preparation unexpectedly resumed")
+
     began = time.monotonic()
     try:
         async with httpx.AsyncClient(base_url="http://sandbox.local", transport=httpx.MockTransport(handler)) as http:
@@ -5876,6 +5880,7 @@ async def test_capacity_wait_is_independent_of_execution_budget(
                     runner._assigned_attempt_lifecycle(batch_id=batch_id, artifact=artifact, claimed=claimed),
                     orchestrator=cast(TaskRunOrchestrator, Orchestrator()),
                     sandbox_client=client,
+                    prepare_inputs=slow_preparation if finish == "preparation_expired" else None,
                 )
             )
             if finish == "cancelled":
@@ -5898,7 +5903,7 @@ async def test_capacity_wait_is_independent_of_execution_budget(
                     assert failure.terminal_attempt.error_code == "validator_internal_timeout"
                     assert failure.terminal_attempt.terminal_effect is MinerTaskAttemptTerminalEffect.DELIVERY_FAILURE
                     assert claimed.remaining_dispatch_seconds() == 0
-                    assert requests == 1
+                    assert requests == (0 if finish == "preparation_expired" else 1)
             if finish != "admitted":
                 assert not sessions._sessions
                 assert harness._slots.locked()
@@ -6327,3 +6332,35 @@ def test_failure_without_completion_does_not_use_finalization_clock(tmp_path):
         error_code=MinerTaskErrorCode.MINER_RESPONSE_INVALID, error_message="missing completion",
     )
     assert result.run.details.elapsed_ms is None
+
+
+async def test_workspace_cleanup_error_preserves_completed_execution(tmp_path):
+    runner, batch_id, artifact, task, *_ = _assigned_task_test_context(tmp_path)
+    assignment = MinerTaskWorkAssignment(
+        batch_id=batch_id, artifact=artifact, task=task, attempt_number=1, max_attempts=2,
+        assignment_token=_ASSIGNMENT_TOKEN,
+    )
+    work = _AssignedWork()
+    claimed = work.claim_initial_for_dispatch(assignment)
+
+    class Sandbox(_AdmittingSandbox):
+        def admission(self, limit_seconds, token, *, workspace_id):
+            assert workspace_id == "workspace"
+            return super().admission(limit_seconds, token)
+
+        def consume_workspace_release(self, workspace):
+            return workspace == "workspace"
+
+    class Orchestrator:
+        async def execute(self, request, **_kwargs):
+            return _successful_execution(request)
+
+    release = Mock(side_effect=OSError("filesystem unavailable"))
+    outcome = await runner._run_admitted_assignment(
+        runner._assigned_attempt_lifecycle(batch_id=batch_id, artifact=artifact, claimed=claimed),
+        orchestrator=cast(TaskRunOrchestrator, Orchestrator()), sandbox_client=Sandbox(),
+        prepare_inputs=AsyncMock(return_value="workspace"), release_inputs=release, sandbox_identifier="sandbox",
+    )
+    release.assert_called_once_with("sandbox", "workspace")
+    assert outcome.execution_to_queue is not None
+    assert not work.failed_before_start

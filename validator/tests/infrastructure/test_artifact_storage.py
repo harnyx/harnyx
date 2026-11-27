@@ -44,7 +44,7 @@ def test_preallocation_failure_keeps_owned_image_and_slot(tmp_path, monkeypatch)
     def full(*args):
         raise OSError("disk full")
 
-    monkeypatch.setattr(os, "posix_fallocate", full)
+    monkeypatch.setattr(os, "posix_fallocate", full, raising=False)
     with pytest.raises(OSError, match="disk full"):
         pool.prepare("consumer")
     slot = pool.slots()[0]
@@ -521,3 +521,116 @@ def test_uncertain_probe_creation_retains_storage_through_finish(monkeypatch):
     reclaim.assert_not_called()
     assert not any(call.args[0].action == "release" for call in requests.call_args_list)
     assert not any(call.args[0] == "rm" for call in commands.call_args_list)
+
+
+def test_workspace_preparation_can_overlap_across_live_sandboxes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    storage = manager()
+    storage._ready = True
+    both_helpers_running = Barrier(2)
+    for identifier in ("one", "two"):
+        root = tmp_path / identifier
+        root.mkdir()
+        storage._deployments[identifier] = identifier
+        storage._input_roots[identifier] = (root, identifier)
+    monkeypatch.setattr(storage, "_run", lambda *args: both_helpers_running.wait(timeout=5))
+    with ThreadPoolExecutor(2) as pool:
+        jobs = {identifier: pool.submit(storage.prepare_inputs, identifier, ()) for identifier in ("one", "two")}
+        for identifier, job in jobs.items():
+            storage.release_inputs(identifier, job.result())
+    assert not storage._preparing
+
+
+def test_stop_reclaims_input_directory_after_release_failed(tmp_path, monkeypatch):
+    storage = manager()
+    storage._state_dir = tmp_path
+    directory = tmp_path / "competition-inputs" / "consumer" / "input-dir"
+    directory.mkdir(parents=True)
+    (directory / "problem.txt").touch()
+    storage._deployments["container"] = "consumer"
+    storage._workspace_inputs["container", "workspace"] = directory
+    with monkeypatch.context() as patch:
+        patch.setattr("shutil.rmtree", Mock(side_effect=OSError("filesystem unavailable")))
+        with pytest.raises(OSError):
+            storage.release_inputs("container", "workspace")
+    assert storage._workspace_inputs["container", "workspace"] == directory
+
+    monkeypatch.setattr(storage, "_container", lambda _: None)
+    monkeypatch.setattr(storage, "_volume", lambda _: None)
+    requests = Mock(return_value=Reply(slots=[Slot(index=0, consumer="consumer")]))
+    monkeypatch.setattr(storage, "_request", requests)
+    storage._docker_manager.stop.return_value = True
+    assert storage.stop(SandboxDeployment(client=Mock(), identifier="container"))
+    assert not directory.parent.exists()
+    assert requests.call_args.args[0].action == "reclaim"
+
+
+@pytest.mark.parametrize("finish_launch_first", [True, False])
+def test_running_sandbox_can_prepare_during_launch_and_shutdown_waits_for_both(
+    tmp_path, monkeypatch, finish_launch_first,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    storage = manager()
+    storage._ready = True
+    storage._mountpoint = "/backing"
+    storage._deployments["running"] = "running"
+    storage._input_roots["running"] = (tmp_path, "running-volume")
+    slot = Slot(index=1, consumer="starting")
+    monkeypatch.setattr(storage, "_prepare", lambda _: slot)
+    monkeypatch.setattr(storage, "_loop_number", lambda _: 7)
+    launch_entered, allow_launch = Event(), Event()
+    workspace_entered, allow_workspace = Event(), Event()
+    reclaim_entered = Event()
+
+    def launch(options):
+        launch_entered.set()
+        assert allow_launch.wait(5)
+        return SandboxDeployment(client=Mock(), identifier="new")
+
+    def run(*args):
+        if args[0] == "run":
+            workspace_entered.set()
+            assert allow_workspace.wait(5)
+
+    def reclaim(_):
+        assert allow_launch.is_set() and allow_workspace.is_set()
+        reclaim_entered.set()
+
+    storage._docker_manager.start.side_effect = launch
+    monkeypatch.setattr(storage, "_run", run)
+    monkeypatch.setattr(storage, "_request", lambda _: Reply(slots=[slot]))
+    monkeypatch.setattr(storage, "_reclaim", reclaim)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        starting = pool.submit(storage.start, SandboxOptions(image="image", container_name="starting"))
+        try:
+            assert launch_entered.wait(5)
+            workspace = pool.submit(storage.prepare_inputs, "running", ())
+            assert workspace_entered.wait(5)
+            queued = pool.submit(storage.start, SandboxOptions(image="image", container_name="queued"))
+            closing = pool.submit(storage.close)
+            with storage._preparations:
+                assert storage._preparations.wait_for(lambda: not storage._ready, timeout=5)
+            with pytest.raises(RuntimeError, match="not ready"):
+                storage.prepare_inputs("running", ())
+            if finish_launch_first:
+                allow_launch.set()
+                assert starting.result(timeout=5).identifier == "new"
+            else:
+                allow_workspace.set()
+                assert workspace.result(timeout=5)
+            assert not reclaim_entered.is_set()
+        finally:
+            allow_launch.set()
+            allow_workspace.set()
+        assert starting.result(timeout=5).identifier == "new"
+        assert workspace.result(timeout=5)
+        closing.result(timeout=5)
+        with pytest.raises(RuntimeError, match="not ready"):
+            queued.result(timeout=5)
+    storage._docker_manager.start.assert_called_once()
+    assert reclaim_entered.is_set()

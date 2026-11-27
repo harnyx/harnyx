@@ -32,6 +32,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+image-metadata = [
+  "pillow==13.0.0",
+  "pyseccomp==0.1.2; sys_platform == 'linux'",
+]
 dev = [
   "pytest>=7.4",
 ]
@@ -76,6 +80,7 @@ include = [
 ]
 
 [tool.deptry.package_module_name_map]
+pillow = "PIL"
 aiobotocore = "aiobotocore"
 harnyx-miner-sdk = "harnyx_miner_sdk"
 anthropic = "anthropic"

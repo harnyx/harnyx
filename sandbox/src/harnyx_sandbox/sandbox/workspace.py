@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -33,6 +35,16 @@ class QueryWorkspaces:
             self.remove_later(path)
             raise
         return path
+
+    def prepared(self, key: str) -> str:
+        path = self.root / key
+        info = path.lstat()
+        if info.st_uid != 0 or not stat.S_ISDIR(info.st_mode) or not (info.st_mode & stat.S_ISVTX):
+            raise RuntimeError("invalid protected competition workspace")
+        entry = path / "input"
+        if not entry.is_symlink() or entry.lstat().st_uid != 0 or not entry.is_dir():
+            raise RuntimeError("missing verified competition inputs")
+        return str(path)
 
     def remove_later(self, path: str) -> None:
         if not self._capacity.acquire(blocking=False):
@@ -64,7 +76,17 @@ class QueryWorkspaces:
                 )
 
         # Python's fd-based rmtree does not traverse substituted symlinks on Linux.
-        shutil.rmtree(path, onerror=onerror)
+        if os.path.ismount("/sandbox/problem-inputs"):
+            # The protected directory and input entry retire with the loop volume.
+            for entry in Path(path).iterdir():
+                if entry.name == "input":
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, onerror=onerror)
+                else:
+                    entry.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path, onerror=onerror)
 
     def close(self) -> None:
         # Container removal owns leftovers; do not hold shutdown for pending files.

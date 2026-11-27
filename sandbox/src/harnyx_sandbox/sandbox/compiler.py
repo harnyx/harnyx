@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import pyseccomp as seccomp
 from pydantic import BaseModel
 
 from harnyx_miner_sdk._internal.tool_invoker import bind_tool_invoker
@@ -50,6 +49,10 @@ from harnyx_sandbox.sandbox.worker_protocol import (
     read_frame,
     send,
 )
+
+# Linux workers preload the filter library before forking or loading miner code.
+if sys.platform == "linux":
+    import pyseccomp as seccomp
 
 
 def open_process_handle(pid: int) -> int:
@@ -88,6 +91,8 @@ def protect_process(*, subreaper: bool = False) -> None:
 
 
 def restrict_worker() -> None:
+    if sys.platform != "linux":
+        raise RuntimeError("Sandbox worker isolation requires Linux")
     protect_process()
     # Every operation is denied unless this runtime explicitly needs it.
     rules = seccomp.SyscallFilter(defaction=seccomp.ERRNO(errno.EPERM))

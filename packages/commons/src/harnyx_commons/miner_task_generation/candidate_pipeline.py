@@ -289,6 +289,7 @@ class CandidatePipeline:
                             result.cycles[-1].f1_scores[role] > SOLVER_MISS_F1 for role in SOLVER_ROLES
                         )
                         result.finalized = FinalizedTask(
+                            inputs=session.input_buffers.files if session.input_buffers is not None else (),
                             task=MinerTask(
                                 task_id=uuid4(),
                                 query=Query(text=last_tested_draft.question, output_schema=schema, fast=fast),

@@ -2149,3 +2149,62 @@ async def test_image_upload_relay_separates_rejection_from_server_failure(failur
         assert "private downstream address" not in str(caught.value)
     finally:
         await client.aclose()
+
+
+@pytest.mark.anyio("asyncio")
+@pytest.mark.parametrize("case", ["complete", "truncated", "first_waiter_cancelled"])
+async def test_manifest_is_loaded_once_when_inputs_are_prepared_together(case: str) -> None:
+    batch_id, task_id = uuid4(), uuid4()
+    reads = 0
+    reading = asyncio.Event()
+    resume = asyncio.Event()
+    files = [
+        {"filename": str(i), "size_bytes": 0, "sha256": "a" * 64, "download_url": "https://s3.example/object"}
+        for i in range(129)
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request.method == "GET":
+            reads += 1
+            assert request.url.path == f"/v2/miner-task-work/input-manifests/{task_id}"
+            assert request.headers["Authorization"] == "Bearer scoped-token"
+            reading.set()
+            if case == "first_waiter_cancelled":
+                await resume.wait()
+            records = files if case == "truncated" else [*files, {"count": len(files)}]
+            return httpx.Response(200, content="\n".join(map(json.dumps, records)))
+        tasks = [
+            {"batch_id": str(batch_id), "artifact": {"uid": i, "artifact_id": str(uuid4()),
+             "content_hash": "abc", "size_bytes": 1}, "task": {"task_id": str(task_id), "query": {"text": "Q"}},
+             "attempt_number": 1, "max_attempts": 1, "assignment_token": _ASSIGNMENT_TOKEN,
+             "input_manifest_grant": "scoped-token"}
+            for i in range(10)
+        ]
+        return httpx.Response(200, json={"tasks": tasks})
+
+    client = HttpPlatformClient(
+        base_url="https://mock.local", hotkey=_keypair(), transport=httpx.MockTransport(handler)
+    )
+    assignments = await client.request_miner_task_work(
+        target_concurrency=10, max_active_artifacts=10, active_attempts=()
+    )
+    assert reads == 0
+    loaders = [item.load_inputs for item in assignments if item.load_inputs is not None]
+    assert len(loaders) == 10
+    if case == "first_waiter_cancelled":
+        waiting = [asyncio.create_task(load()) for load in loaders]
+        await reading.wait()
+        waiting[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting[0]
+        resume.set()
+        assert all(len(manifest) == 129 for manifest in await asyncio.gather(*waiting[1:]))
+    elif case == "truncated":
+        errors = await asyncio.gather(*(load() for load in loaders), return_exceptions=True)
+        assert all(isinstance(error, PlatformClientError) for error in errors)
+    else:
+        manifests = await asyncio.gather(*(load() for load in loaders))
+        assert len(manifests[0]) == 129
+        assert all(files is manifests[0] for files in manifests)
+    assert reads == 1

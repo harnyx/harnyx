@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from harnyx_commons.bittensor import build_canonical_request
+from harnyx_commons.domain.competition_input import CompetitionInputDownload
 from harnyx_commons.domain.miner_task import EvaluationTrace, MinerTask, MinerTaskScoringContract, Response
 from harnyx_commons.domain.session import LlmUsageTotals, Session, SessionStatus
 from harnyx_commons.domain.tool_call import ToolExecutionFacts
@@ -400,7 +401,76 @@ class HttpPlatformClient(PlatformPort):
         tasks = payload.get("tasks", ())
         if not isinstance(tasks, list):
             raise PlatformClientError(status_code=response.status_code, message="platform work tasks are invalid")
-        return tuple(_miner_task_work_assignment(task) for task in tasks)
+        manifests: dict[UUID, Callable[[], Awaitable[tuple[CompetitionInputDownload, ...]]]] = {}
+        assignments = []
+        for item in tasks:
+            if not isinstance(item, dict):
+                raise PlatformClientError(status_code=None, message="invalid assignment")
+            wire = dict(item)
+            grant = wire.pop("input_manifest_grant", None)
+            assignment = _miner_task_work_assignment(wire)
+            if grant is not None:
+                if not isinstance(grant, str) or not grant:
+                    raise PlatformClientError(status_code=None, message="invalid manifest reference")
+                task_id = assignment.task.task_id
+                if task_id not in manifests:
+                    manifests[task_id] = self._input_manifest_loader(task_id, grant)
+                assignment = assignment.model_copy(update={"load_inputs": manifests[task_id]})
+            assignments.append(assignment)
+        return tuple(assignments)
+
+    def _input_manifest_loader(
+        self, task_id: UUID, grant: str,
+    ) -> Callable[[], Awaitable[tuple[CompetitionInputDownload, ...]]]:
+        pending: asyncio.Task[tuple[CompetitionInputDownload, ...]] | None = None
+        waiters = 0
+
+        async def fetch() -> tuple[CompetitionInputDownload, ...]:
+            try:
+                return await self._read_input_manifest(task_id, grant)
+            except Exception:
+                raise PlatformClientError(status_code=None, message="competition input manifest unavailable") from None
+
+        async def load() -> tuple[CompetitionInputDownload, ...]:
+            nonlocal pending, waiters
+            if pending is None:
+                pending = asyncio.create_task(fetch())
+            waiters += 1
+            try:
+                return await asyncio.shield(pending)
+            finally:
+                waiters -= 1
+                if not waiters and not pending.done():
+                    abandoned, pending = pending, None
+                    abandoned.cancel()
+                    await asyncio.gather(abandoned, return_exceptions=True)
+                elif pending.done() and not pending.cancelled():
+                    pending.exception()  # Observe a failure if the last waiter was cancelled as the GET completed.
+
+        return load
+
+    async def _read_input_manifest(self, task_id: UUID, grant: str) -> tuple[CompetitionInputDownload, ...]:
+        path = f"/v2/miner-task-work/input-manifests/{task_id}"
+        files: list[CompetitionInputDownload] = []
+        complete = False
+        async with self._async_client() as client, client.stream(
+            "GET", path, headers={"Authorization": f"Bearer {grant}"}
+        ) as response:
+            if response.status_code != httpx.codes.OK:
+                raise PlatformClientError(status_code=response.status_code, message="manifest request failed")
+            async for line in response.aiter_lines():
+                row = json.loads(line)
+                if complete:
+                    raise PlatformClientError(status_code=None, message="unexpected data after manifest")
+                if isinstance(row, dict) and set(row) == {"count"}:
+                    complete = type(row["count"]) is int and row["count"] == len(files) and bool(files)
+                    if not complete:
+                        raise PlatformClientError(status_code=None, message="invalid manifest file count")
+                else:
+                    files.append(CompetitionInputDownload.model_validate(row))
+        if not complete:
+            raise PlatformClientError(status_code=None, message="incomplete competition input manifest")
+        return tuple(files)
 
     def submit_miner_task_work_results(
         self,

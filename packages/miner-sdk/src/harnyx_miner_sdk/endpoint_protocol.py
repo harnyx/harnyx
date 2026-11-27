@@ -94,6 +94,24 @@ class EndpointDelegation(BaseModel):
 class EndpointAssignment(BaseModel):
     model_config = _STRICT
 
+    input_manifest_url: str | None = Field(default=None, max_length=2000, repr=False, exclude_if=lambda v: v is None)
+    input_manifest_token: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", repr=False, exclude_if=lambda v: v is None
+    )
+    input_manifest_sha256: str | None = Field(default=None, pattern=_HEX_64, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_manifest(self) -> Self:
+        fields = (self.input_manifest_url, self.input_manifest_token, self.input_manifest_sha256)
+        if any(value is None for value in fields) and any(value is not None for value in fields):
+            raise ValueError("input manifest URL, bearer token and SHA-256 must be supplied together")
+        if self.input_manifest_url is not None:
+            parsed = urlsplit(self.input_manifest_url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                    or parsed.query or parsed.fragment):
+                raise ValueError("input manifest requires an HTTPS download URL")
+        return self
+
     assignment_id: UUID
     query: Query
     query_digest: str = Field(pattern=_HEX_64)

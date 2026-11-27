@@ -45,10 +45,10 @@ from harnyx_commons.miner_task_scoring import (
     EvaluationScoringConfig,
     EvaluationScoringService,
 )
-from harnyx_commons.sandbox.docker import DockerSandboxManager
 from harnyx_commons.sandbox.manager import SandboxManager
 from harnyx_commons.sandbox.options import SandboxOptions
 from harnyx_commons.sandbox.runtime import ContainerSecurity, build_sandbox_options, create_sandbox_manager
+from harnyx_commons.sandbox.state import DEFAULT_STATE_DIR
 from harnyx_commons.storage_diagnostics import StorageProbeReport
 from harnyx_commons.tools.decision_models import DecisionQueryRequest
 from harnyx_commons.tools.dto import ToolInvocationRequest, tool_payload_for_invocation
@@ -268,7 +268,7 @@ class RuntimeContext:
 
     settings: Settings
     platform_hotkey: bt.Keypair
-    sandbox_manager: DockerSandboxManager
+    sandbox_manager: ArtifactStorageSandboxManager
     batch_blocking_executor: Executor
     session_manager: SessionManager
     session_registry: InMemorySessionRegistry
@@ -408,11 +408,16 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
     )
     scoring_service = _direct_scoring_service(scoring_services)
 
-    sandbox_manager = create_sandbox_manager(logger_name="harnyx_validator.sandbox")
-    if not sandbox_manager.cleanup_stale_sandbox_containers(
-        labels=SANDBOX_LABELS, name_prefix=f"{SANDBOX_CONTAINER_NAME_PREFIX}-",
-    ):
-        raise RuntimeError("stale sandbox removal unconfirmed; execution startup blocked")
+    sandbox_manager = ArtifactStorageSandboxManager(
+        create_sandbox_manager(logger_name="harnyx_validator.sandbox"),
+        inspect_current_validator_runtime(),
+        state_dir=Path(DEFAULT_STATE_DIR),
+        iops=resolved.artifact_iops,
+        bytes_per_second=resolved.artifact_io_mib_per_second * 1024**2,
+    )
+    sandbox_manager.recover(
+        sandbox_labels=dict(SANDBOX_LABELS), sandbox_name_prefix=f"{SANDBOX_CONTAINER_NAME_PREFIX}-",
+    )
     entrypoint_factory, orchestrator_factory, options_factory = _build_factories(
         resolved=resolved,
         state=state,
@@ -1390,6 +1395,10 @@ async def close_runtime_resources(runtime: RuntimeContext) -> None:
         await obj.aclose()
 
     runtime.batch_blocking_executor.shutdown(wait=False, cancel_futures=True)
+    try:
+        await asyncio.to_thread(runtime.sandbox_manager.close)
+    except Exception:
+        logger.warning("artifact storage shutdown incomplete; retained for recovery", exc_info=True)
     for owned in _unique_aclose_targets(
         runtime.search_client,
         runtime.llm_provider_registry,

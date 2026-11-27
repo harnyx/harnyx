@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 import threading
 import time
 from dataclasses import replace
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from harnyx_commons.domain.competition_input import CompetitionInputDownload
 from harnyx_commons.sandbox.docker import DockerSandboxManager
 from harnyx_commons.sandbox.manager import SandboxDeployment, SandboxStartError
 from harnyx_commons.sandbox.options import BlockIOLimits, SandboxOptions
+from harnyx_commons.sandbox.state import resolve_artifact_state_mount
 from harnyx_validator.infrastructure.artifact_storage_helper import IMAGE_BYTES, Reply, Request, RuntimeOwner, Slot
+from harnyx_validator.infrastructure.competition_inputs import VerifiedInputFiles, stage_inputs
 
 logger = logging.getLogger(__name__)
 _LABEL = "ai.harnyx.artifact-storage"
@@ -76,9 +81,14 @@ class ArtifactStorageSandboxManager:
         docker_binary: str = "docker",
         pool_name: str = "harnyx-artifact-storage",
         image_bytes: int = IMAGE_BYTES,
+        state_dir: Path | None = None,
     ) -> None:
         if iops <= 0 or bytes_per_second <= 0:
             raise ValueError("artifact I/O limits must be positive")
+        self._state_dir = state_dir
+        self._verified_inputs = VerifiedInputFiles()
+        self._workspace_inputs: dict[tuple[str, str], Path] = {}
+        self._input_roots: dict[str, tuple[Path, str]] = {}
         self._iops = iops
         self._bytes_per_second = bytes_per_second
         self._docker_manager = docker_manager
@@ -89,7 +99,9 @@ class ArtifactStorageSandboxManager:
         self._backing = f"{pool_name}-backing"
         self._image_bytes = image_bytes
         self._mountpoint = ""
-        self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._preparations = threading.Condition()
+        self._preparing: dict[str, int] = {}
         self._ready = False
         self._helper_started = False
         self._claimed = False
@@ -143,7 +155,7 @@ class ArtifactStorageSandboxManager:
 
     def recover(self, *, sandbox_labels: dict[str, str], sandbox_name_prefix: str) -> None:
         """Claim ownership before stale sandbox removal; never recover a live owner."""
-        with self._lock:
+        with self._lifecycle_lock, self._preparations:
             self._ready = False
             previous = self._container(self._helper)
             if previous is not None:
@@ -284,15 +296,24 @@ class ArtifactStorageSandboxManager:
             self._run("volume", "rm", name)  # no force; Docker refuses remaining references
         if self._volume(name) is not None:
             raise RuntimeError(f"slot {slot.index}: volume removal unconfirmed")
+        with self._preparations:
+            self._input_roots.pop(slot.consumer, None)
+        if self._state_dir is not None and Path(slot.consumer).name == slot.consumer:
+            directory = self._state_dir / "competition-inputs" / slot.consumer
+            if directory.exists():
+                for workspace in directory.iterdir():
+                    self._verified_inputs.forget(workspace)
+                shutil.rmtree(directory)
         self._request(Request(action="reclaim", index=slot.index))
 
     def start(self, options: SandboxOptions) -> SandboxDeployment:
         # Keep launch and activation inside the lifecycle lock: otherwise close
         # could delete the volume before Docker uses it (Docker would recreate
         # an unlimited ordinary named volume).
-        with self._lock:
-            if not self._ready:
-                raise RuntimeError("artifact storage not ready")
+        with self._lifecycle_lock:
+            with self._preparations:
+                if not self._ready:
+                    raise RuntimeError("artifact storage not ready")
             try:
                 slot = self._prepare(options.container_name)
             except Exception:
@@ -300,6 +321,17 @@ class ArtifactStorageSandboxManager:
                 raise
             try:
                 self._loop_number(slot)
+                if self._state_dir is not None:
+                    root = self._state_dir / "competition-inputs" / options.container_name
+                    root.mkdir(parents=True, exist_ok=False)
+                    mount = resolve_artifact_state_mount(
+                        state_dir=self._state_dir, artifact_host_path=root / "input",
+                        artifact_container_path="/sandbox/problem-inputs/input",
+                    )
+                    options = replace(options, volumes=(*options.volumes, *mount.bind_volumes),
+                                      volume_subpath_mounts=(*options.volume_subpath_mounts, *mount.volume_subpaths))
+                    with self._preparations:
+                        self._input_roots[options.container_name] = (root, self._filesystem(slot))
                 deployment = self._docker_manager.start(replace(
                     options, volumes=(*options.volumes, (self._filesystem(slot), "/sandbox/queries", "rw")),
                     block_io_limits=self._io_limits(slot),
@@ -307,13 +339,15 @@ class ArtifactStorageSandboxManager:
             except SandboxStartError as exc:
                 self._uncertain_creation = True
                 if exc.unremoved_deployment.identifier:
-                    self._deployments[exc.unremoved_deployment.identifier] = options.container_name
+                    with self._preparations:
+                        self._deployments[exc.unremoved_deployment.identifier] = options.container_name
                 raise
             except Exception:
                 self._cleanup_consumer(options.container_name)
                 raise
             if deployment.identifier:
-                self._deployments[deployment.identifier] = options.container_name
+                with self._preparations:
+                    self._deployments[deployment.identifier] = options.container_name
             try:
                 self._request(Request(action="activate", index=slot.index))
             except Exception as exc:
@@ -321,6 +355,54 @@ class ArtifactStorageSandboxManager:
                     "artifact storage activation unconfirmed", unremoved_deployment=deployment,
                 ) from exc
             return deployment
+
+    def prepare_inputs(
+        self, identifier: str, files: tuple[CompetitionInputDownload, ...], stopped: threading.Event | None = None,
+    ) -> str:
+        with self._preparations:
+            if not self._ready:
+                raise RuntimeError("artifact storage not ready")
+            consumer = self._deployments[identifier]
+            root, volume = self._input_roots[consumer]
+            self._preparing[consumer] = self._preparing.get(consumer, 0) + 1
+        directory = None
+        try:
+            directory = stage_inputs(root, files, stopped or threading.Event(), self._verified_inputs)
+            key = uuid4().hex
+            if stopped and stopped.is_set():
+                raise InterruptedError("competition input preparation cancelled")
+            self._run(
+                "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--user", "0", "--security-opt", "no-new-privileges",
+                "--mount", f"type=volume,src={volume},dst=/queries,volume-nocopy",
+                "--entrypoint", _PYTHON, self._identity.image_id, "-m", _MODULE, "workspace", key, directory.name,
+            )
+            with self._preparations:
+                if self._deployments.get(identifier) != consumer:
+                    raise RuntimeError("competition sandbox stopped during input preparation")
+                self._workspace_inputs[identifier, key] = directory
+            return key
+        except BaseException:
+            if directory is not None:
+                self._verified_inputs.forget(directory)
+                shutil.rmtree(directory)
+            raise
+        finally:
+            with self._preparations:
+                self._preparing[consumer] -= 1
+                if not self._preparing[consumer]:
+                    del self._preparing[consumer]
+                    self._preparations.notify_all()
+
+    def release_inputs(self, identifier: str, workspace: str) -> None:
+        with self._preparations:
+            directory = self._workspace_inputs.get((identifier, workspace))
+            if directory is None:
+                return
+            self._verified_inputs.forget(directory)
+            if directory.exists():
+                shutil.rmtree(directory)
+            del self._workspace_inputs[identifier, workspace]
 
     def _cleanup_consumer(self, consumer: str) -> None:
         try:
@@ -333,8 +415,12 @@ class ArtifactStorageSandboxManager:
     def stop(self, deployment: SandboxDeployment) -> bool:
         removed = self._docker_manager.stop(deployment)
         if removed and deployment.identifier:
-            with self._lock:
+            with self._lifecycle_lock, self._preparations:
                 consumer = self._deployments.pop(deployment.identifier, deployment.identifier)
+                self._preparations.wait_for(lambda: consumer not in self._preparing)
+                for lease in tuple(self._workspace_inputs):
+                    if lease[0] == deployment.identifier:
+                        del self._workspace_inputs[lease]
                 self._cleanup_consumer(consumer)
         return removed
 
@@ -350,8 +436,13 @@ class ArtifactStorageSandboxManager:
 
     def close(self) -> None:
         """Release helper only after all slots have been reclaimed."""
-        with self._lock:
+        with self._preparations:
             self._ready = False
+            self._preparations.notify_all()
+        # Close admission before waiting for an in-flight launch. Never wait for
+        # the lifecycle lock while holding the condition needed by that launch.
+        with self._lifecycle_lock, self._preparations:
+            self._preparations.wait_for(lambda: not self._preparing)
             if self._uncertain_creation:
                 raise RuntimeError("container creation outcome uncertain; storage retained for recovery")
             for slot in self._request(Request(action="list")).slots:

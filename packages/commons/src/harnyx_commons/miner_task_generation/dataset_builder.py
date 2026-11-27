@@ -13,6 +13,11 @@ from harnyx_commons.domain.miner_task import MinerTask
 from harnyx_commons.domain.tool_usage_accounting import (
     merge_complete_actual_cost_usage,
 )
+from harnyx_commons.miner_task_generation.input_buffers import (
+    CandidateInputBuffers,
+    GenerationInputBudget,
+    release_failed_input_frames,
+)
 from harnyx_commons.task_ownership import wait_for_owned_task
 
 from .candidate_pipeline import CandidatePipeline, GenerationRunnerPort
@@ -23,6 +28,7 @@ from .contracts import (
     CandidateResult,
     CandidateSession,
     ConstructionAuthorPort,
+    FinalizedTask,
     FinalizedTaskCallback,
     FinalizedTaskRejectedError,
     GenerationCheckpoint,
@@ -53,6 +59,7 @@ class MinerTaskDatasetBuilder:
     ) -> None:
         if not 0 < timeout_seconds <= 7200:
             raise ValueError("Generation timeout must be positive and at most two hours")
+        self._input_budget = GenerationInputBudget()
         self._runner = runner
         self._author = author
         self._pipeline = CandidatePipeline(runner=runner, author=author, render_reference=render_reference)
@@ -138,9 +145,29 @@ class MinerTaskDatasetBuilder:
         on_finalized_task: FinalizedTaskCallback | None,
         on_checkpoint: Callable[[int, GenerationCheckpoint], Awaitable[None]] | None,
     ) -> None:
-        acceptance_errors: list[Exception] = []
+        first_rejection: FinalizedTaskRejectedError | None = None
 
         async def generate(slot: int) -> None:
+            nonlocal first_rejection
+            buffers = CandidateInputBuffers(self._input_budget)
+            sessions[slot].input_buffers = buffers
+            try:
+                rejection = await generate_with_buffers(slot, buffers)
+                if rejection is not None:
+                    if buffers.files:
+                        release_failed_input_frames(rejection)
+                    if first_rejection is None:
+                        first_rejection = rejection
+            except BaseException as error:
+                if buffers.files:
+                    release_failed_input_frames(error)
+                raise
+            finally:
+                sessions[slot].input_buffers = None
+                buffers.close()
+
+        async def generate_with_buffers(slot: int, buffers: CandidateInputBuffers) -> FinalizedTaskRejectedError | None:
+            rejection = None
             session = sessions[slot]
             candidate = result.candidates[slot]
 
@@ -160,13 +187,13 @@ class MinerTaskDatasetBuilder:
             if candidate.finalized is not None:
                 cancellation = None
                 try:
+                    if not buffers.owns(candidate.finalized.inputs):
+                        raise ValueError("generated inputs require a candidate memory reservation")
                     if on_finalized_task is not None:
-                        finalized = candidate.finalized
-
-                        async def publish() -> None:
+                        async def publish(finalized: FinalizedTask) -> None:
                             await on_finalized_task(slot, finalized)
 
-                        publication = asyncio.create_task(publish())
+                        publication = asyncio.create_task(publish(candidate.finalized))
                         cancellation = await wait_for_owned_task(publication)
                         publication.result()
                 except asyncio.CancelledError:
@@ -175,7 +202,6 @@ class MinerTaskDatasetBuilder:
                     candidate.finalized = None
                     raise
                 except Exception as exc:
-                    acceptance_errors.append(exc)
                     candidate.status = "operational_failure"
                     candidate.error_type = type(exc).__name__
                     candidate.finalized = None
@@ -186,6 +212,10 @@ class MinerTaskDatasetBuilder:
                     logger.debug("task_generation.acceptance.failure.details", exc_info=True)
                     if not isinstance(exc, FinalizedTaskRejectedError):
                         raise
+                    rejection = exc
+                finally:
+                    if candidate.finalized is not None and candidate.finalized.inputs:
+                        candidate.finalized = candidate.finalized.model_copy(update={"inputs": ()})
                 if cancellation is not None:
                     raise cancellation
             logger.info(
@@ -193,6 +223,7 @@ class MinerTaskDatasetBuilder:
                 extra={"data": {"output_slot": slot, "outcome": candidate.status, "elapsed_ms": candidate.elapsed_ms}},
             )
             logger.debug("task_generation.candidate.details", extra={"data": candidate.model_dump(mode="json")})
+            return rejection
 
         tasks = [asyncio.create_task(generate(slot)) for slot in range(result.target_count)]
         try:
@@ -206,5 +237,5 @@ class MinerTaskDatasetBuilder:
                 await wait_for_owned_task(task)
                 if task.done() and not task.cancelled():
                     task.exception()  # Retrieve drained failures; the primary error still propagates.
-        if acceptance_errors:
-            raise acceptance_errors[0]
+        if first_rejection is not None:
+            raise first_rejection
