@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -972,13 +973,34 @@ async def test_platform_tool_proxy_grant_posts_attempt_number() -> None:
 
 
 @pytest.mark.anyio("asyncio")
-async def test_platform_tool_proxy_grant_retries_transient_connect_timeout_then_succeeds() -> None:
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: httpx.ConnectTimeout("grant connect timed out", request=req),
+        lambda req: httpx.RemoteProtocolError("Server disconnected without sending a response.", request=req),
+        lambda req: httpx.ReadError("grant read failed", request=req),
+        lambda req: httpx.WriteError("grant write failed", request=req),
+        lambda req: httpx.ReadTimeout("grant read timed out", request=req),
+        lambda req: httpx.PoolTimeout("grant pool timed out", request=req),
+    ],
+    ids=[
+        "connect_timeout",
+        "remote_protocol_error",
+        "read_error",
+        "write_error",
+        "read_timeout",
+        "pool_timeout",
+    ],
+)
+async def test_platform_tool_proxy_grant_retries_transient_http_error_then_succeeds(
+    exc_factory: Callable[[httpx.Request], httpx.HTTPError],
+) -> None:
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if len(requests) == 1:
-            raise httpx.ConnectTimeout("grant connect timed out", request=request)
+            raise exc_factory(request)
         return httpx.Response(
             status_code=200,
             json={"token": "platform-tool-proxy-token", "expires_at": "2026-05-30T12:15:00+00:00"},
@@ -1005,6 +1027,100 @@ async def test_platform_tool_proxy_grant_retries_transient_connect_timeout_then_
         "/v1/platform-tool-proxy/grants",
         "/v1/platform-tool-proxy/grants",
     ]
+
+
+@pytest.mark.anyio("asyncio")
+async def test_platform_tool_proxy_grant_does_not_retry_connect_error() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed", request=request)
+
+    client = AsyncPlatformToolProxyPlatformClient(
+        base_url="https://mock.local",
+        hotkey=_keypair(),
+        transport=httpx.MockTransport(handler),
+        grant_retry_delays_seconds=(0.0, 0.0),
+    )
+
+    with pytest.raises(PlatformToolProxyInvocationError) as exc_info:
+        await client.create_platform_tool_proxy_grant(
+            batch_id=uuid4(),
+            artifact_id=uuid4(),
+            task_id=uuid4(),
+            validator_session_id=uuid4(),
+            attempt_number=1,
+            assignment_token=_ASSIGNMENT_TOKEN,
+        )
+
+    assert exc_info.value.status_code == 0
+    assert exc_info.value.error_code == "platform_tool_proxy_grant_failed"
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio("asyncio")
+async def test_platform_tool_proxy_client_expires_idle_keepalive_connections_after_two_seconds() -> None:
+    accepted_connections = 0
+    response_body = json.dumps(
+        {"token": "platform-tool-proxy-token", "expires_at": "2026-05-30T12:15:00+00:00"}
+    ).encode("utf-8")
+    raw_response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Connection: keep-alive\r\n"
+        + f"Content-Length: {len(response_body)}\r\n\r\n".encode("ascii")
+        + response_body
+    )
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted_connections
+        accepted_connections += 1
+        try:
+            while True:
+                header_block = await reader.readuntil(b"\r\n\r\n")
+                content_length = 0
+                for line in header_block.decode("iso-8859-1").split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                if content_length:
+                    await reader.readexactly(content_length)
+                writer.write(raw_response)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = AsyncPlatformToolProxyPlatformClient(
+        base_url=f"http://127.0.0.1:{port}",
+        hotkey=_keypair(),
+        grant_retry_delays_seconds=(),
+    )
+    try:
+        grant_kwargs = {
+            "batch_id": uuid4(),
+            "artifact_id": uuid4(),
+            "task_id": uuid4(),
+            "validator_session_id": uuid4(),
+            "attempt_number": 1,
+            "assignment_token": _ASSIGNMENT_TOKEN,
+        }
+        await client.create_platform_tool_proxy_grant(**grant_kwargs)
+        await client.create_platform_tool_proxy_grant(**grant_kwargs)
+        assert accepted_connections == 1
+
+        await asyncio.sleep(2.1)
+
+        await client.create_platform_tool_proxy_grant(**grant_kwargs)
+        assert accepted_connections == 2
+    finally:
+        await client.aclose()
+        server.close()
+        await server.wait_closed()
 
 
 @pytest.mark.anyio("asyncio")

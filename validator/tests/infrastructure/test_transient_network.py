@@ -53,6 +53,23 @@ def test_classifies_httpx_connect_timeout() -> None:
 
 
 @pytest.mark.parametrize(
+    ("exc", "expected_kind"),
+    [
+        (httpx.RemoteProtocolError("Server disconnected without sending a response."), "remote_protocol_error"),
+        (httpx.ReadError("read failed"), "read_error"),
+        (httpx.WriteError("write failed"), "write_error"),
+    ],
+)
+def test_classifies_httpx_stale_connection_errors(exc: httpx.HTTPError, expected_kind: str) -> None:
+    cause = classify_transient_network_failure(exc)
+
+    assert cause is not None
+    assert cause.kind == expected_kind
+    assert cause.exception_type == type(exc).__name__
+    assert cause.errno is None
+
+
+@pytest.mark.parametrize(
     "message",
     [
         "timed out while waiting for handshake response",
@@ -104,6 +121,8 @@ def test_classifies_nested_cause_or_context() -> None:
         ConnectionError("connection failed"),
         TimeoutError("_ssl.c:line: The handshake operation timed out"),
         httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"),
+        httpx.ReadTimeout("read timed out"),
+        httpx.PoolTimeout("pool timed out"),
     ],
 )
 def test_does_not_classify_non_transient_shapes(exc: BaseException) -> None:

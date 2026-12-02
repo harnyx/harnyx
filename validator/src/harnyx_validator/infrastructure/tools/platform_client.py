@@ -92,6 +92,11 @@ _GET_ATTEMPTS = 2
 _PLATFORM_WORK_TASKS_READ_TIMEOUT_SECONDS = 300.0
 _PLATFORM_WORK_RESULT_TIMEOUT_SECONDS = 300.0
 _PLATFORM_TOOL_PROXY_GRANT_RETRY_DELAYS_SECONDS = (0.25, 1.0)
+_PLATFORM_TOOL_PROXY_HTTP_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=2.0,
+)
 _LLM_USAGE_TOTALS_ADAPTER = TypeAdapter(dict[str, dict[str, LlmUsageTotals]])
 _TOOL_USAGE_ADAPTER = TypeAdapter(ToolUsageSummary)
 _SCORING_CONTRACT_ADAPTER = TypeAdapter(MinerTaskScoringContract)
@@ -585,6 +590,7 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=self.timeout_seconds,
+            limits=_PLATFORM_TOOL_PROXY_HTTP_LIMITS,
             transport=self.transport,
         )
 
@@ -683,8 +689,7 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
             try:
                 response = await self._client.post(path, content=body, headers=headers)
             except httpx.HTTPError as exc:
-                transient = classify_transient_network_failure(exc)
-                if transient is None or not retry_remaining:
+                if not _is_retryable_grant_http_error(exc) or not retry_remaining:
                     raise PlatformToolProxyInvocationError(
                         status_code=0,
                         error_code="platform_tool_proxy_grant_failed",
@@ -1269,6 +1274,12 @@ _NON_PROVIDER_PLATFORM_TOOL_PROXY_ERROR_CODES = frozenset(
         "platform_tool_proxy_execution_failed",
     }
 )
+
+
+def _is_retryable_grant_http_error(exc: httpx.HTTPError) -> bool:
+    return classify_transient_network_failure(exc) is not None or isinstance(
+        exc, (httpx.ReadTimeout, httpx.PoolTimeout)
+    )
 
 
 def _is_transient_platform_tool_proxy_grant_response(response: httpx.Response) -> bool:

@@ -23,6 +23,12 @@ _WEBSOCKET_HANDSHAKE_TIMEOUT_MESSAGES = frozenset(
 _SSL_HANDSHAKE_TIMEOUT_MESSAGE = re.compile(
     r"^_ssl\.c:\d+: The handshake operation timed out$"
 )
+_HTTPX_TRANSIENT_EXCEPTION_KINDS: tuple[tuple[type[httpx.HTTPError], str], ...] = (
+    (httpx.ConnectTimeout, "connect_timeout"),
+    (httpx.RemoteProtocolError, "remote_protocol_error"),
+    (httpx.ReadError, "read_error"),
+    (httpx.WriteError, "write_error"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,11 +69,12 @@ def classify_transient_network_failure(exc: BaseException) -> TransientNetworkCa
                     exception_type=type(candidate).__name__,
                     errno=candidate_errno,
                 )
-        if isinstance(candidate, httpx.ConnectTimeout):
-            return TransientNetworkCause(
-                kind="connect_timeout",
-                exception_type=type(candidate).__name__,
-            )
+        for exc_type, kind in _HTTPX_TRANSIENT_EXCEPTION_KINDS:
+            if isinstance(candidate, exc_type):
+                return TransientNetworkCause(
+                    kind=kind,
+                    exception_type=type(candidate).__name__,
+                )
     return None
 
 
