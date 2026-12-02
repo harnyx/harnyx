@@ -2042,6 +2042,22 @@ Body: [RegisterValidatorRequest](#model-registervalidatorrequest)
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
 | `base_url` |  |  | req | `string` |
+| `cgroup_probe` |  |  | opt | [CgroupProbeReport](#model-cgroupprobereport) (nullable) |
+|  | `active_mode` |  | req | `string` (enum: [isolated, flat_fallback]) |
+|  | `cgroup_driver` |  | opt | `string` (nullable) |
+|  | `cgroup_version` |  | opt | `string` (nullable) |
+|  | `checked_at` |  | req | `string` (format: date-time) |
+|  | `cleanup` |  | req | `string` (enum: [succeeded, not_needed, unconfirmed]) |
+|  | `cleanup_details` |  | opt | `string` (default: ) |
+|  | `details` |  | opt | `string` (default: ) |
+|  | `docker_api_version` |  | opt | `string` (nullable) |
+|  | `docker_engine_version` |  | opt | `string` (nullable) |
+|  | `isolation_label` |  | opt | `string` (nullable) |
+|  | `probe_id` |  | req | `string` (format: uuid) |
+|  | `query_memory_limits_mib` |  | req | array[`integer`] |
+|  | `sandbox_image_id` |  | opt | `string` (nullable) |
+|  | `stage` |  | req | `string` |
+|  | `status` |  | req | `string` (enum: [succeeded, failed, skipped]) |
 | `local_image_id` |  |  | opt | `string` (nullable) |
 | `registry_digest` |  |  | opt | `string` (nullable) |
 | `source_revision` |  |  | opt | `string` (nullable) |
@@ -2267,6 +2283,186 @@ Body: [StatusResponse](#model-statusresponse)
     "url"
   ],
   "title": "AnswerCitation",
+  "type": "object"
+}
+```
+
+</details>
+
+<a id="model-cgroupprobereport"></a>
+### Model: CgroupProbeReport
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `active_mode` |  |  | req | `string` (enum: [isolated, flat_fallback]) |
+| `cgroup_driver` |  |  | opt | `string` (nullable) |
+| `cgroup_version` |  |  | opt | `string` (nullable) |
+| `checked_at` |  |  | req | `string` (format: date-time) |
+| `cleanup` |  |  | req | `string` (enum: [succeeded, not_needed, unconfirmed]) |
+| `cleanup_details` |  |  | opt | `string` (default: ) |
+| `details` |  |  | opt | `string` (default: ) |
+| `docker_api_version` |  |  | opt | `string` (nullable) |
+| `docker_engine_version` |  |  | opt | `string` (nullable) |
+| `isolation_label` |  |  | opt | `string` (nullable) |
+| `probe_id` |  |  | req | `string` (format: uuid) |
+| `query_memory_limits_mib` |  |  | req | array[`integer`] |
+| `sandbox_image_id` |  |  | opt | `string` (nullable) |
+| `stage` |  |  | req | `string` |
+| `status` |  |  | req | `string` (enum: [succeeded, failed, skipped]) |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "active_mode": {
+      "enum": [
+        "isolated",
+        "flat_fallback"
+      ],
+      "title": "Active Mode",
+      "type": "string"
+    },
+    "cgroup_driver": {
+      "anyOf": [
+        {
+          "maxLength": 64,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Cgroup Driver"
+    },
+    "cgroup_version": {
+      "anyOf": [
+        {
+          "maxLength": 32,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Cgroup Version"
+    },
+    "checked_at": {
+      "format": "date-time",
+      "title": "Checked At",
+      "type": "string"
+    },
+    "cleanup": {
+      "enum": [
+        "succeeded",
+        "not_needed",
+        "unconfirmed"
+      ],
+      "title": "Cleanup",
+      "type": "string"
+    },
+    "cleanup_details": {
+      "default": "",
+      "maxLength": 12000,
+      "title": "Cleanup Details",
+      "type": "string"
+    },
+    "details": {
+      "default": "",
+      "maxLength": 12000,
+      "title": "Details",
+      "type": "string"
+    },
+    "docker_api_version": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Docker Api Version"
+    },
+    "docker_engine_version": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Docker Engine Version"
+    },
+    "isolation_label": {
+      "anyOf": [
+        {
+          "maxLength": 64,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Isolation Label"
+    },
+    "probe_id": {
+      "format": "uuid",
+      "title": "Probe Id",
+      "type": "string"
+    },
+    "query_memory_limits_mib": {
+      "items": {
+        "exclusiveMinimum": 0.0,
+        "type": "integer"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "title": "Query Memory Limits Mib",
+      "type": "array"
+    },
+    "sandbox_image_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Sandbox Image Id"
+    },
+    "stage": {
+      "maxLength": 160,
+      "title": "Stage",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "succeeded",
+        "failed",
+        "skipped"
+      ],
+      "title": "Status",
+      "type": "string"
+    }
+  },
+  "required": [
+    "probe_id",
+    "checked_at",
+    "status",
+    "active_mode",
+    "stage",
+    "cleanup",
+    "query_memory_limits_mib"
+  ],
+  "title": "CgroupProbeReport",
   "type": "object"
 }
 ```
@@ -9166,6 +9362,22 @@ Body: [StatusResponse](#model-statusresponse)
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
 | `base_url` |  |  | req | `string` |
+| `cgroup_probe` |  |  | opt | [CgroupProbeReport](#model-cgroupprobereport) (nullable) |
+|  | `active_mode` |  | req | `string` (enum: [isolated, flat_fallback]) |
+|  | `cgroup_driver` |  | opt | `string` (nullable) |
+|  | `cgroup_version` |  | opt | `string` (nullable) |
+|  | `checked_at` |  | req | `string` (format: date-time) |
+|  | `cleanup` |  | req | `string` (enum: [succeeded, not_needed, unconfirmed]) |
+|  | `cleanup_details` |  | opt | `string` (default: ) |
+|  | `details` |  | opt | `string` (default: ) |
+|  | `docker_api_version` |  | opt | `string` (nullable) |
+|  | `docker_engine_version` |  | opt | `string` (nullable) |
+|  | `isolation_label` |  | opt | `string` (nullable) |
+|  | `probe_id` |  | req | `string` (format: uuid) |
+|  | `query_memory_limits_mib` |  | req | array[`integer`] |
+|  | `sandbox_image_id` |  | opt | `string` (nullable) |
+|  | `stage` |  | req | `string` |
+|  | `status` |  | req | `string` (enum: [succeeded, failed, skipped]) |
 | `local_image_id` |  |  | opt | `string` (nullable) |
 | `registry_digest` |  |  | opt | `string` (nullable) |
 | `source_revision` |  |  | opt | `string` (nullable) |
@@ -9195,6 +9407,16 @@ Body: [StatusResponse](#model-statusresponse)
       "minLength": 1,
       "title": "Base Url",
       "type": "string"
+    },
+    "cgroup_probe": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/CgroupProbeReport"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "local_image_id": {
       "anyOf": [
