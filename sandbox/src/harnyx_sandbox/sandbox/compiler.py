@@ -8,6 +8,8 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import importlib.abc
+import importlib.machinery
 import io
 import json
 import os
@@ -30,6 +32,7 @@ from pydantic import BaseModel
 from harnyx_miner_sdk._internal.tool_invoker import bind_tool_invoker
 from harnyx_miner_sdk.context import ContextSnapshot
 from harnyx_miner_sdk.decorators import get_entrypoint
+from harnyx_miner_sdk.sandbox_protocol import EVALUATION_RESOURCE_POLICY_ENV
 from harnyx_miner_sdk.tools.image_models import ImageReference, ImageUploadRequest
 from harnyx_miner_sdk.tools.proxy import ToolInvocationError
 from harnyx_sandbox.sandbox.tool_stream import WorkerToolStream
@@ -490,7 +493,49 @@ async def run_query(channel: socket.socket, preload_failure: WorkerError | None,
         writer.close()
 
 
-def child_main(fds: list[int], code: types.CodeType, path: str, workspace: str | None = None) -> None:
+_BLOCKED_FLAT_FALLBACK_IMPORT_ROOTS = frozenset({"pypdfium2", "pypdfium2_raw", "PIL"})
+
+
+class _BlockedImportFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, blocked_roots: frozenset[str]) -> None:
+        self._blocked_roots = blocked_roots
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        del path, target
+        root = fullname.partition(".")[0]
+        if root in self._blocked_roots:
+            raise ModuleNotFoundError(
+                f"module {fullname!r} is disabled without per-query cgroup isolation",
+                name=fullname,
+            )
+        return None
+
+
+def _should_allow_pdf_wheels(*, has_cgroup_fd: bool) -> bool:
+    return os.getenv(EVALUATION_RESOURCE_POLICY_ENV) != "1" or has_cgroup_fd
+
+
+def install_flat_fallback_pdf_import_guard() -> None:
+    """Block accidental imports of bundled PDF rendering wheels in flat-cgroup fallback mode."""
+    for name in tuple(sys.modules):
+        if name.partition(".")[0] in _BLOCKED_FLAT_FALLBACK_IMPORT_ROOTS:
+            sys.modules.pop(name, None)
+    sys.meta_path.insert(0, _BlockedImportFinder(_BLOCKED_FLAT_FALLBACK_IMPORT_ROOTS))
+
+
+def child_main(
+    fds: list[int],
+    code: types.CodeType,
+    path: str,
+    workspace: str | None = None,
+    *,
+    allow_pdf_wheels: bool = True,
+) -> None:
     channel_fd, stdout_fd, stderr_fd = fds
     os.dup2(stdout_fd, 1)
     os.dup2(stderr_fd, 2)
@@ -508,6 +553,8 @@ def child_main(fds: list[int], code: types.CodeType, path: str, workspace: str |
     )
     try:
         restrict_worker()
+        if not allow_pdf_wheels:
+            install_flat_fallback_pdf_import_guard()
         if workspace is not None:
             os.chdir(workspace)
             for name in ("TMPDIR", "TEMP", "TMP"):
@@ -560,7 +607,7 @@ def main() -> None:
                     control.send(json.dumps({"kind": "exited", "id": key, "status": status}).encode())
             if not select.select([control], [], [], 0.02)[0]:
                 continue
-            data, ancillary, _flags, _address = control.recvmsg(4096, socket.CMSG_SPACE(3 * array.array("i").itemsize))
+            data, ancillary, _flags, _address = control.recvmsg(4096, socket.CMSG_SPACE(4 * array.array("i").itemsize))
             if not data:
                 return
             command = json.loads(data)
@@ -580,18 +627,30 @@ def main() -> None:
                     received = array.array("i")
                     received.frombytes(payload)
                     fds.extend(received)
-            if command["kind"] != "fork" or len(fds) != 3:
+            if command["kind"] != "fork" or len(fds) not in (3, 4):
                 raise RuntimeError("invalid trusted compiler command")
+            has_cgroup_fd = len(fds) == 4
+            allow_pdf_wheels = _should_allow_pdf_wheels(has_cgroup_fd=has_cgroup_fd)
             gate_read, gate_write = os.pipe()
             pid = os.fork()
             if pid == 0:
                 os.close(gate_write)
                 try:
+                    if has_cgroup_fd:
+                        cgroup_fd = fds.pop()
+                        try:
+                            if os.write(cgroup_fd, b"0") != 1:
+                                os._exit(125)
+                        except OSError:
+                            os._exit(125)
+                        finally:
+                            with contextlib.suppress(OSError):
+                                os.close(cgroup_fd)
                     if os.read(gate_read, 1) != b"1":
                         os._exit(0)
                 finally:
                     os.close(gate_read)
-                child_main(fds, code, path, command.get("workspace"))
+                child_main(fds, code, path, command.get("workspace"), allow_pdf_wheels=allow_pdf_wheels)
             os.close(gate_read)
             gates[command["id"]] = gate_write
             for fd in fds:

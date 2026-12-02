@@ -25,6 +25,9 @@ class SandboxAdmission(BaseModel):
 
 
 EVALUATION_RESOURCE_POLICY_ENV = "SANDBOX_EVALUATION_RESOURCE_POLICY"
+QUERY_CGROUP_ISOLATION_ENV = "SANDBOX_QUERY_CGROUP_ISOLATION"
+QUERY_CGROUP_ISOLATION_LABEL = "ai.harnyx.sandbox.query-cgroup-isolation"
+QUERY_CGROUP_ISOLATION_V1 = "v1"
 SANDBOX_OOM_AFFECTED = "SandboxOomAffected"
 SANDBOX_OOM_DRAINING = "SandboxOomDraining"
 
@@ -37,3 +40,4 @@ class SandboxResourceStatus(BaseModel):
     counter_status: Literal["ready", "unavailable", "disabled"]
     oom_kill_count: int = Field(ge=0)
     draining: bool
+    leaf_oom_count: int = Field(default=0, ge=0)

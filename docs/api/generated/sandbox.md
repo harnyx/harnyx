@@ -30,6 +30,7 @@ Body: [SandboxAdmission](#model-sandboxadmission)
 | `deadline_monotonic_ns` |  |  | req | `integer` |
 | `generation` |  |  | req | `string` |
 | `reservation_id` |  |  | req | `string` |
+| `workspace_id` |  |  | opt | `string` (nullable) |
 
 **Responses**
 `200` Successful Response
@@ -77,6 +78,7 @@ Body: [EntrypointRequest](#model-entrypointrequest)
 |  | `deadline_monotonic_ns` |  | req | `integer` |
 |  | `generation` |  | req | `string` |
 |  | `reservation_id` |  | req | `string` |
+|  | `workspace_id` |  | opt | `string` (nullable) |
 | `context` |  |  | req | [_EntrypointContext](#model-_entrypointcontext) |
 |  | `cost_budget` |  | opt | [ToolBudgetDTO](#model-toolbudgetdto) (nullable) |
 |  |  | `session_budget_usd` | req | `number` |
@@ -129,6 +131,7 @@ Body: [AdmissionRequest](#model-admissionrequest)
 | --- | --- | --- | --- | --- |
 | `include_wait_in_budget` |  |  | opt | `boolean` (default: False) |
 | `limit_seconds` |  |  | req | `number` |
+| `workspace_id` |  |  | opt | `string` (nullable) |
 
 **Responses**
 `200` Successful Response
@@ -140,6 +143,7 @@ Body: [SandboxAdmission](#model-sandboxadmission)
 | `deadline_monotonic_ns` |  |  | req | `integer` |
 | `generation` |  |  | req | `string` |
 | `reservation_id` |  |  | req | `string` |
+| `workspace_id` |  |  | opt | `string` (nullable) |
 
 `422` Validation Error
 Content-Type: `application/json`
@@ -190,6 +194,7 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
 | --- | --- | --- | --- | --- |
 | `counter_status` |  |  | req | `string` (enum: [ready, unavailable, disabled]) |
 | `draining` |  |  | req | `boolean` |
+| `leaf_oom_count` |  |  | opt | `integer` (default: 0) |
 | `oom_kill_count` |  |  | req | `integer` |
 
 
@@ -248,6 +253,7 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
 | --- | --- | --- | --- | --- |
 | `include_wait_in_budget` |  |  | opt | `boolean` (default: False) |
 | `limit_seconds` |  |  | req | `number` |
+| `workspace_id` |  |  | opt | `string` (nullable) |
 
 <details>
 <summary>JSON schema</summary>
@@ -265,6 +271,18 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
       "exclusiveMinimum": 0.0,
       "title": "Limit Seconds",
       "type": "number"
+    },
+    "workspace_id": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Workspace Id"
     }
   },
   "required": [
@@ -286,6 +304,7 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
 |  | `deadline_monotonic_ns` |  | req | `integer` |
 |  | `generation` |  | req | `string` |
 |  | `reservation_id` |  | req | `string` |
+|  | `workspace_id` |  | opt | `string` (nullable) |
 | `context` |  |  | req | [_EntrypointContext](#model-_entrypointcontext) |
 |  | `cost_budget` |  | opt | [ToolBudgetDTO](#model-toolbudgetdto) (nullable) |
 |  |  | `session_budget_usd` | req | `number` |
@@ -416,6 +435,7 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
 | `deadline_monotonic_ns` |  |  | req | `integer` |
 | `generation` |  |  | req | `string` |
 | `reservation_id` |  |  | req | `string` |
+| `workspace_id` |  |  | opt | `string` (nullable) |
 
 <details>
 <summary>JSON schema</summary>
@@ -438,6 +458,18 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
       "minLength": 1,
       "title": "Reservation Id",
       "type": "string"
+    },
+    "workspace_id": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Workspace Id"
     }
   },
   "required": [
@@ -459,6 +491,7 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
 | --- | --- | --- | --- | --- |
 | `counter_status` |  |  | req | `string` (enum: [ready, unavailable, disabled]) |
 | `draining` |  |  | req | `boolean` |
+| `leaf_oom_count` |  |  | opt | `integer` (default: 0) |
 | `oom_kill_count` |  |  | req | `integer` |
 
 <details>
@@ -481,6 +514,12 @@ Body: [SandboxResourceStatus](#model-sandboxresourcestatus)
     "draining": {
       "title": "Draining",
       "type": "boolean"
+    },
+    "leaf_oom_count": {
+      "default": 0,
+      "minimum": 0.0,
+      "title": "Leaf Oom Count",
+      "type": "integer"
     },
     "oom_kill_count": {
       "minimum": 0.0,

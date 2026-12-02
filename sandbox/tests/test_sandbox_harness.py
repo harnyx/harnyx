@@ -552,18 +552,30 @@ async def test_unsent_worker_call_does_not_leak_capacity(failure, stream):
 
 
 @pytest.mark.parametrize("mounted", [False, True])
-def test_evaluation_workspaces_require_launcher_mount(monkeypatch, mounted):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_evaluation_workspaces_require_launcher_mount(monkeypatch, mounted, isolated):
     """Predeployment without a mount must preserve ordinary read-only execution."""
     from unittest.mock import Mock
 
     from harnyx_sandbox.sandbox import harness as module
 
     monkeypatch.setenv(module.EVALUATION_RESOURCE_POLICY_ENV, "1")
+    if isolated:
+        monkeypatch.setenv(module.QUERY_CGROUP_ISOLATION_ENV, "1")
+        fake_slots = Mock(slot_count=3)
+        monkeypatch.setattr(module.QuerySlots, "connect", classmethod(lambda cls: fake_slots))
+    else:
+        monkeypatch.delenv(module.QUERY_CGROUP_ISOLATION_ENV, raising=False)
     monkeypatch.setattr(module, "EvaluationMemoryState", Mock())
-    monkeypatch.setattr(module.os.path, "ismount", lambda path: mounted)
+    monkeypatch.setattr(
+        module.os.path,
+        "ismount",
+        lambda path: True if (isolated and path == "/gate") else mounted,
+    )
     workspace_factory = Mock()
     monkeypatch.setattr(module, "QueryWorkspaces", workspace_factory)
     runtime = module.SandboxHarness()
     runtime.initialize_resources()
     assert workspace_factory.call_count == int(mounted)
     assert (runtime._workspaces is not None) is mounted
+    assert runtime._slots is not None and runtime._slots._value == (3 if isolated else 10)

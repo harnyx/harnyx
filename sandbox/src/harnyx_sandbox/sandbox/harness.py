@@ -32,6 +32,7 @@ from harnyx_miner_sdk.sandbox_headers import (
 )
 from harnyx_miner_sdk.sandbox_protocol import (
     EVALUATION_RESOURCE_POLICY_ENV,
+    QUERY_CGROUP_ISOLATION_ENV,
     SANDBOX_OOM_AFFECTED,
     SANDBOX_OOM_DRAINING,
     AdmissionRequest,
@@ -48,6 +49,7 @@ from harnyx_sandbox.sandbox.compiler import (
     signal_process_handle,
 )
 from harnyx_sandbox.sandbox.memory import EvaluationMemoryState
+from harnyx_sandbox.sandbox.query_slots import QuerySlots
 from harnyx_sandbox.sandbox.tool_stream import SupervisorToolStream
 from harnyx_sandbox.sandbox.worker_protocol import (
     MAX_FRAME_BYTES,
@@ -624,14 +626,31 @@ class SandboxHarness:
         self._memory: EvaluationMemoryState | None = None
         self._slots: asyncio.Semaphore | None = None
         self._workspaces: QueryWorkspaces | None = None
+        self._query_slots: QuerySlots | None = None
 
     def initialize_resources(self) -> None:
-        if os.getenv(EVALUATION_RESOURCE_POLICY_ENV) == "1" and self._memory is None:
-            self._memory = EvaluationMemoryState()
-            self._slots = asyncio.Semaphore(10)
-            # Only launchers supplying a workspace mount enable file I/O.
-            if os.path.ismount("/sandbox/queries"):
-                self._workspaces = QueryWorkspaces()
+        if os.getenv(EVALUATION_RESOURCE_POLICY_ENV) != "1" or self._memory is not None:
+            return
+        if os.getenv(QUERY_CGROUP_ISOLATION_ENV) == "1":
+            if not os.path.ismount("/gate"):
+                raise RuntimeError("query cgroup isolation requested without /gate mount")
+            query_slots = QuerySlots.connect()
+            try:
+                memory = EvaluationMemoryState(query_slots=query_slots)
+                workspaces = QueryWorkspaces() if os.path.ismount("/sandbox/queries") else None
+            except BaseException:
+                query_slots.close()
+                raise
+            self._memory = memory
+            self._query_slots = query_slots
+            self._slots = asyncio.Semaphore(query_slots.slot_count)
+            self._workspaces = workspaces
+            return
+        self._memory = EvaluationMemoryState()
+        self._slots = asyncio.Semaphore(10)
+        # Only launchers supplying a workspace mount enable file I/O.
+        if os.path.ismount("/sandbox/queries"):
+            self._workspaces = QueryWorkspaces()
 
     def resource_status(self) -> SandboxResourceStatus:
         if self._memory is None:
@@ -643,6 +662,7 @@ class SandboxHarness:
                 counter_status="unavailable",
                 oom_kill_count=self._memory.oom_kill_count,
                 draining=self._memory.draining,
+                leaf_oom_count=self._memory.leaf_oom_count,
             )
 
     def _check_resources(self, *, started: bool = False) -> None:
@@ -766,6 +786,8 @@ class SandboxHarness:
         await asyncio.gather(*self._invocations, return_exceptions=True)
         if self._workspaces is not None:
             self._workspaces.close()
+        if self._query_slots is not None:
+            self._query_slots.close()
 
     async def invoke(
         self, entrypoint_name: str, body: EntrypointRequest, *,
@@ -806,9 +828,13 @@ class SandboxHarness:
                 completion.seal()
                 return self._unwrap_result(QueryResult(error=failure))
             remaining = (admission.deadline_monotonic_ns - time.monotonic_ns()) / 1e9
+            slot_fd = self._query_slots.claim(admission.reservation_id) if self._query_slots is not None else None
+            if slot_fd is not None:
+                self._check_resources(started=True)
             async with asyncio.timeout(max(0, remaining)) as execution_deadline:
                 return await self._invoke_child(
                     compiler,
+                    slot_fd,
                     admission,
                     Invocation(entrypoint=entrypoint_name, payload=body.payload, context=context_data),
                     body.tool_config,
@@ -829,19 +855,45 @@ class SandboxHarness:
             raise
         except Exception as exc:
             self._check_resources(started=True)
+            if self._query_slots is not None and self._query_slots.isolated_oom_confirmed(admission.reservation_id):
+                raise HTTPException(
+                    500,
+                    detail={
+                        "code": "UnhandledException",
+                        "error": "query memory limit exceeded",
+                        "exception": "MemoryError",
+                    },
+                ) from exc
             raise HTTPException(
                 500, detail={"error": "entrypoint worker failed", "exception": type(exc).__name__}
             ) from exc
         finally:
             if cleanup_confirmed and item.cleanup_confirmed:
-                self._release_slot(admission)
-                completion.released_workspace = admission.workspace_id
+                if self._query_slots is not None and self._query_slots.has_owner(admission.reservation_id):
+                    try:
+                        if self._memory is not None:
+                            self._memory.finalize_slot(admission.reservation_id)
+                        else:
+                            slot = self._query_slots.slot_for(admission.reservation_id)
+                            if slot is not None:
+                                self._query_slots.release(admission.reservation_id, finalized_events=slot.last_observed)
+                    except Exception:
+                        logger.exception(
+                            "failed to finalize query cgroup leaf; retiring sandbox",
+                            extra={"reservation_id": admission.reservation_id},
+                        )
+                        item.cleanup_confirmed = False
+                        self._retired.set()
+                if item.cleanup_confirmed:
+                    self._release_slot(admission)
+                    completion.released_workspace = admission.workspace_id
             if task is not None:
                 self._invocations.discard(task)
 
     async def _invoke_child(
         self,
         compiler: _Compiler,
+        slot_fd: int | None,
         admission: SandboxAdmission,
         request: Invocation,
         config: ToolConfig,
@@ -881,7 +933,10 @@ class SandboxHarness:
                     )
                 proxy = self._tool_factory(config, headers) if self._tool_factory else None
                 await compiler.fork(
-                    admission.reservation_id, (child.fileno(), stdout.write_fd, stderr.write_fd), workspace=workspace,
+                    admission.reservation_id,
+                    (child.fileno(), stdout.write_fd, stderr.write_fd)
+                    + ((slot_fd,) if slot_fd is not None else ()),
+                    workspace=workspace,
                 )
                 child.close()
                 stdout.close_write()
@@ -1055,6 +1110,9 @@ class SandboxHarness:
 
     async def _stop_query_child(self, compiler: _Compiler, key: str, workspace: str | None) -> None:
         await compiler.stop_child(key)
+        if self._query_slots is not None and self._query_slots.has_owner(key):
+            if not await asyncio.to_thread(self._query_slots.wait_empty, key):
+                raise SandboxCleanupUnconfirmedError("query cgroup leaf remains populated")
         if workspace is not None and self._workspaces is not None:
             self._workspaces.remove_later(workspace)
 
