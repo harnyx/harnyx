@@ -2523,3 +2523,72 @@ async def test_saturated_validator_keeps_reporting_the_started_session(monkeypat
         assert worker._work_request_task is None
     finally:
         await worker.stop()
+
+
+async def test_periodic_cleanup_passes_active_artifact_content_hashes_until_group_closes() -> None:
+    artifact = _artifact(uid=1)
+    assignment = _assignment(batch_id=uuid4(), artifact=artifact, task=_task("active"))
+    release_group = asyncio.Event()
+    group_started = asyncio.Event()
+    cleanup_calls: list[frozenset[str]] = []
+    cleanup_called = asyncio.Event()
+    now = [100.0]
+
+    class Platform:
+        def __init__(self) -> None:
+            self.sent = False
+
+        async def request_miner_task_work(self, **_kwargs):
+            if not self.sent:
+                self.sent = True
+                return (assignment,)
+            return ()
+
+        async def submit_miner_task_result(self, _result):
+            return None
+
+    async def execute_artifact(artifact_id, assigned_work, close_requested, result_queue):
+        del artifact_id, result_queue
+        await assigned_work.take_for_startup()
+        group_started.set()
+        await release_group.wait()
+        await close_requested.wait()
+
+    def periodic_cleanup(active_hashes: frozenset[str]) -> None:
+        cleanup_calls.append(active_hashes)
+        cleanup_called.set()
+
+    worker = PlatformWorkWorker(
+        platform=Platform(),
+        execute_artifact_assignments=execute_artifact,
+        target_concurrency=4,
+        max_active_artifacts=2,
+        monotonic_clock=lambda: now[0],
+        periodic_cleanup=periodic_cleanup,
+        cleanup_interval_seconds=60.0,
+    )
+
+    await worker.run_once()
+    await asyncio.sleep(0)
+    await worker.run_once()
+    await asyncio.wait_for(group_started.wait(), timeout=2)
+
+    # First cleanup tick while artifact group is active protects its content_hash.
+    now[0] += 61.0
+    await worker.run_once()
+    await asyncio.wait_for(cleanup_called.wait(), timeout=2)
+    await worker.run_once()
+    assert cleanup_calls == [frozenset({artifact.content_hash})]
+
+    # Close the group and run another cleanup tick; hash is no longer protected.
+    cleanup_called.clear()
+    release_group.set()
+    for group in worker._active_artifacts.values():
+        group.close_intake()
+    await asyncio.sleep(0.05)
+    now[0] += 61.0
+    await worker.run_once()
+    await asyncio.wait_for(cleanup_called.wait(), timeout=2)
+    await worker.run_once()
+    assert cleanup_calls == [frozenset({artifact.content_hash}), frozenset()]
+

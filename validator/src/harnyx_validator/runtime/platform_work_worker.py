@@ -184,6 +184,7 @@ class _AssignedArtifactGroup:
     dispatch_ready: bool = False
     deferred_delivery_failure: PlatformOwnedTaskResult | None = None
     service_stop: asyncio.Event = field(default_factory=asyncio.Event)
+    content_hashes: set[str] = field(default_factory=set)
 
     @property
     def shutdown_requested(self) -> bool:
@@ -205,6 +206,7 @@ class _AssignedArtifactGroup:
             state=state,
             dispatchable_at=now if self.dispatch_ready else None,
         )
+        self.content_hashes.add(assignment.artifact.content_hash)
         self.assignment_queue.put_nowait(assignment)
         return True
 
@@ -379,6 +381,8 @@ class PlatformWorkWorker:
         dispatch_start_lease_seconds: float = _PLATFORM_WORK_DISPATCH_START_LEASE_SECONDS,
         monotonic_clock: Callable[[], float] = time.monotonic,
         submission_store: PendingSubmissionRecorder | None = None,
+        periodic_cleanup: Callable[[frozenset[str]], None] | None = None,
+        cleanup_interval_seconds: float = 600.0,
     ) -> None:
         if target_concurrency < 1:
             raise ValueError("target_concurrency must be positive")
@@ -388,6 +392,8 @@ class PlatformWorkWorker:
             raise ValueError("poll_interval_seconds must be positive")
         if dispatch_start_lease_seconds <= 0:
             raise ValueError("dispatch_start_lease_seconds must be positive")
+        if cleanup_interval_seconds <= 0:
+            raise ValueError("cleanup_interval_seconds must be positive")
         scoring_executors = dict(score_execution_by_model or {})
         if scoring_executors and scoring_slot_config is None:
             raise ValueError("scoring_slot_config is required when scoring executors are configured")
@@ -422,6 +428,10 @@ class PlatformWorkWorker:
         self._last_work_poll = monotonic_clock()
         self._next_task_request_at = self._last_work_poll
         self._next_scoring_request_at = self._last_work_poll
+        self._periodic_cleanup = periodic_cleanup
+        self._cleanup_interval_seconds = cleanup_interval_seconds
+        self._next_cleanup_at = self._last_work_poll + cleanup_interval_seconds
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -440,6 +450,7 @@ class PlatformWorkWorker:
         try:
             await asyncio.wait_for(task, timeout=timeout)
         finally:
+            await self._cancel_periodic_cleanup_task()
             await self._cancel_scoreable_execution_request_task()
             await self._cancel_work_request_task()
             await self._cancel_scoring_tasks()
@@ -539,6 +550,8 @@ class PlatformWorkWorker:
         self._fail_expired_dispatchable_assignments()
         self._collect_artifact_group_results()
         self._collect_closed_artifact_groups()
+        self._collect_periodic_cleanup()
+        self._maybe_start_periodic_cleanup()
         if self._pending_executions:
             if not await self._submit_pending_executions():
                 return
@@ -612,6 +625,45 @@ class PlatformWorkWorker:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         self._work_request_task = None
+
+    def _active_content_hashes(self) -> frozenset[str]:
+        hashes: set[str] = set()
+        for group in self._active_artifacts.values():
+            hashes.update(group.content_hashes)
+        return frozenset(hashes)
+
+    def _collect_periodic_cleanup(self) -> None:
+        task = self._cleanup_task
+        if task is None or not task.done():
+            return
+        self._cleanup_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("periodic validator cleanup failed", exc_info=exc)
+
+    def _maybe_start_periodic_cleanup(self) -> None:
+        if self._periodic_cleanup is None or self._cleanup_task is not None:
+            return
+        now = self._monotonic_clock()
+        if now < self._next_cleanup_at:
+            return
+        self._next_cleanup_at = now + self._cleanup_interval_seconds
+        active_hashes = self._active_content_hashes()
+        self._cleanup_task = asyncio.create_task(
+            asyncio.to_thread(self._periodic_cleanup, active_hashes),
+            name="validator-periodic-cleanup",
+        )
+
+    async def _cancel_periodic_cleanup_task(self) -> None:
+        task = self._cleanup_task
+        if task is None or task.done():
+            self._cleanup_task = None
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._cleanup_task = None
 
     def _start_scoreable_execution_request(self) -> None:
         if not self._score_execution_by_model or self._scoring_slot_config is None:

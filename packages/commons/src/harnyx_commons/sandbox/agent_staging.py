@@ -99,6 +99,8 @@ def stage_agent_source(
             agent_path=agent_path,
             extra_files=(checksum_path,),
         )
+        os.utime(agent_path, None)
+        os.utime(agent_path.parent, None)
         return AgentArtifact(
             content_hash=content_hash,
             host_path=agent_path,

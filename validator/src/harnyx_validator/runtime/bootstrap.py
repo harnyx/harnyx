@@ -45,6 +45,7 @@ from harnyx_commons.miner_task_scoring import (
     EvaluationScoringConfig,
     EvaluationScoringService,
 )
+from harnyx_commons.sandbox.docker import DockerSandboxManager
 from harnyx_commons.sandbox.manager import SandboxManager
 from harnyx_commons.sandbox.options import SandboxOptions
 from harnyx_commons.sandbox.runtime import ContainerSecurity, build_sandbox_options, create_sandbox_manager
@@ -120,7 +121,10 @@ from harnyx_validator.infrastructure.tools.platform_client import (
     AsyncPlatformToolProxyPlatformClient,
     HttpPlatformClient,
 )
-from harnyx_validator.runtime.agent_artifact import create_platform_agent_resolver
+from harnyx_validator.runtime.agent_artifact import (
+    create_platform_agent_resolver,
+    prune_stale_platform_agents,
+)
 from harnyx_validator.runtime.platform_work_worker import (
     PlatformWorkWorker,
     ScoringExecutor,
@@ -408,15 +412,25 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
     )
     scoring_service = _direct_scoring_service(scoring_services)
 
+    batch_config = EvaluationBatchConfig(artifact_parallelism=15, state_dir=DEFAULT_STATE_DIR)
+    staging_state_dir = Path(batch_config.state_dir)
+    docker_sandbox_manager = create_sandbox_manager(logger_name="harnyx_validator.sandbox")
     sandbox_manager = ArtifactStorageSandboxManager(
-        create_sandbox_manager(logger_name="harnyx_validator.sandbox"),
+        docker_sandbox_manager,
         inspect_current_validator_runtime(),
-        state_dir=Path(DEFAULT_STATE_DIR),
+        state_dir=staging_state_dir,
         iops=resolved.artifact_iops,
         bytes_per_second=resolved.artifact_io_mib_per_second * 1024**2,
     )
     sandbox_manager.recover(
         sandbox_labels=dict(SANDBOX_LABELS), sandbox_name_prefix=f"{SANDBOX_CONTAINER_NAME_PREFIX}-",
+    )
+    _run_validator_disk_cleanup(
+        docker_manager=docker_sandbox_manager,
+        sandbox_image=resolved.sandbox.sandbox_image,
+        state_dir=staging_state_dir,
+        retention_seconds=resolved.run_progress_retention_seconds,
+        active_content_hashes=frozenset(),
     )
     entrypoint_factory, orchestrator_factory, options_factory = _build_factories(
         resolved=resolved,
@@ -470,6 +484,15 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
         max_workers=1,
         thread_name_prefix=_BATCH_BLOCKING_LANE_NAME,
     )
+    def periodic_cleanup(active_content_hashes: frozenset[str]) -> None:
+        _run_validator_disk_cleanup(
+            docker_manager=docker_sandbox_manager,
+            sandbox_image=resolved.sandbox.sandbox_image,
+            state_dir=staging_state_dir,
+            retention_seconds=resolved.run_progress_retention_seconds,
+            active_content_hashes=active_content_hashes,
+        )
+
     platform_work_worker = _build_platform_work_worker(
         resolved=resolved,
         state=state,
@@ -480,6 +503,8 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
         scoring_services=scoring_services,
         orchestrator_factory=orchestrator_factory,
         options_factory=options_factory,
+        batch_config=batch_config,
+        periodic_cleanup=periodic_cleanup,
     )
 
     rating_competition_worker = (
@@ -532,6 +557,37 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
     )
 
 
+def _run_validator_disk_cleanup(
+    *,
+    docker_manager: DockerSandboxManager,
+    sandbox_image: str,
+    state_dir: Path,
+    retention_seconds: int,
+    active_content_hashes: frozenset[str],
+) -> None:
+    try:
+        docker_manager.prune_dangling_images(current_image=sandbox_image)
+    except Exception:
+        logger.warning(
+            "failed pruning superseded dangling sandbox images",
+            extra={"sandbox_image": sandbox_image},
+            exc_info=True,
+        )
+    try:
+        retention_cutoff = datetime.now(UTC) - timedelta(seconds=retention_seconds)
+        prune_stale_platform_agents(
+            state_dir=state_dir,
+            cutoff=retention_cutoff,
+            active_content_hashes=active_content_hashes,
+        )
+    except Exception:
+        logger.warning(
+            "failed pruning stale platform agent directories",
+            extra={"state_dir": str(state_dir)},
+            exc_info=True,
+        )
+
+
 def _build_platform_work_worker(
     *,
     resolved: Settings,
@@ -543,11 +599,13 @@ def _build_platform_work_worker(
     scoring_services: Mapping[str, EvaluationScoringService],
     orchestrator_factory: Callable[[SandboxClient], TaskRunOrchestrator],
     options_factory: Callable[[], SandboxOptions],
+    batch_config: EvaluationBatchConfig | None = None,
+    periodic_cleanup: Callable[[frozenset[str]], None] | None = None,
 ) -> PlatformWorkWorker | None:
     if platform_client is None:
         return None
     agent_resolver = create_platform_agent_resolver(platform_client)
-    config = EvaluationBatchConfig(artifact_parallelism=15)
+    config = batch_config or EvaluationBatchConfig(artifact_parallelism=15)
     planner = BatchExecutionPlanner(
         subtensor_client=subtensor_client,
         sandbox_manager=sandbox_manager,
@@ -611,6 +669,8 @@ def _build_platform_work_worker(
         target_concurrency=45,
         max_active_artifacts=config.artifact_parallelism,
         submission_store=state.progress_tracker,
+        periodic_cleanup=periodic_cleanup,
+        cleanup_interval_seconds=resolved.run_progress_cleanup_interval_seconds,
     )
 
 

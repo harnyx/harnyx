@@ -1556,3 +1556,139 @@ def test_gate_volume_create_failure_with_unconfirmed_cleanup_raises_sandbox_star
     with pytest.raises(SandboxStartError) as exc_info:
         manager.start(options)
     assert exc_info.value.unremoved_deployment.gate_volume == "harnyx-sandbox-vol-leak-gate"
+
+
+def test_prune_dangling_images_removes_only_unreferenced_same_repo_dangling_images() -> None:
+    current_id = "sha256:" + ("a" * 64)
+    removable_id = "sha256:" + ("b" * 64)
+    in_use_id = "sha256:" + ("c" * 64)
+    tagged_id = "sha256:" + ("d" * 64)
+    unrelated_id = "sha256:" + ("e" * 64)
+    repo = "harnyx/harnyx-subnet-sandbox"
+    rm_commands: list[list[str]] = []
+
+    image_metadata = {
+        f"{repo}@sha256:{'1' * 64}": {
+            "Id": current_id,
+            "RepoTags": [],
+            "RepoDigests": [f"{repo}@sha256:{'1' * 64}"],
+        },
+        removable_id: {
+            "Id": removable_id,
+            "RepoTags": [],
+            "RepoDigests": [f"{repo}@sha256:{'2' * 64}"],
+        },
+        in_use_id: {
+            "Id": in_use_id,
+            "RepoTags": [],
+            "RepoDigests": [f"{repo}@sha256:{'3' * 64}"],
+        },
+        tagged_id: {
+            "Id": tagged_id,
+            "RepoTags": [f"{repo}:pinned-backup"],
+            "RepoDigests": [f"{repo}@sha256:{'4' * 64}"],
+        },
+        unrelated_id: {
+            "Id": unrelated_id,
+            "RepoTags": [],
+            "RepoDigests": [f"postgres@sha256:{'5' * 64}"],
+        },
+    }
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if args == ["docker", "image", "inspect", "--format", "{{json .}}", f"{repo}@sha256:{'1' * 64}"]:
+            return subprocess_completed(args, json.dumps(image_metadata[args[-1]]))
+        if args == ["docker", "images", "--filter", "dangling=true", "--no-trunc", "-q"]:
+            return subprocess_completed(args, "\n".join([current_id, in_use_id, removable_id, tagged_id, unrelated_id]))
+        if args[:5] == ["docker", "image", "inspect", "--format", "{{json .}}"]:
+            lines = [json.dumps(image_metadata[image_id]) for image_id in args[5:] if image_id in image_metadata]
+            return subprocess_completed(args, "\n".join(lines))
+        if args[:3] == ["docker", "image", "rm"]:
+            rm_commands.append(args)
+            if args[-1] == in_use_id:
+                raise subprocess.CalledProcessError(1, args, stderr="image is being used by running container")
+            return subprocess_completed(args, f"Deleted: {args[-1]}\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    removed = manager.prune_dangling_images(current_image=f"{repo}@sha256:{'1' * 64}")
+
+    assert removed == (removable_id,)
+    assert rm_commands == [
+        ["docker", "image", "rm", in_use_id],
+        ["docker", "image", "rm", removable_id],
+    ]
+    assert all("-f" not in cmd and "--force" not in cmd for cmd in rm_commands)
+
+
+def test_prune_dangling_images_prunes_extra_candidate_without_repo_digests() -> None:
+    current_id = "sha256:" + ("1" * 64)
+    previous_dangling_id = "sha256:" + ("2" * 64)
+    previous_tagged_id = "sha256:" + ("3" * 64)
+    rm_commands: list[list[str]] = []
+
+    image_metadata = {
+        current_id: {"Id": current_id, "RepoTags": ["harnyx-validator:local"], "RepoDigests": []},
+        previous_dangling_id: {"Id": previous_dangling_id, "RepoTags": [], "RepoDigests": []},
+        previous_tagged_id: {"Id": previous_tagged_id, "RepoTags": ["harnyx-validator:keep"], "RepoDigests": []},
+    }
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if args == ["docker", "image", "inspect", "--format", "{{json .}}", current_id]:
+            return subprocess_completed(args, json.dumps(image_metadata[current_id]))
+        if args == ["docker", "images", "--filter", "dangling=true", "--no-trunc", "-q"]:
+            return subprocess_completed(args, "")
+        if args[:5] == ["docker", "image", "inspect", "--format", "{{json .}}"]:
+            lines = [json.dumps(image_metadata[image_id]) for image_id in args[5:] if image_id in image_metadata]
+            return subprocess_completed(args, "\n".join(lines))
+        if args[:3] == ["docker", "image", "rm"]:
+            rm_commands.append(args)
+            return subprocess_completed(args, f"Deleted: {args[-1]}\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    removed = manager.prune_dangling_images(
+        current_image=current_id,
+        extra_candidate_ids=(previous_dangling_id, previous_tagged_id),
+    )
+
+    assert removed == (previous_dangling_id,)
+    assert rm_commands == [["docker", "image", "rm", previous_dangling_id]]
+
+
+def test_prune_dangling_images_skips_candidates_with_malformed_repo_tags() -> None:
+    current_id = "sha256:" + ("a" * 64)
+    malformed_id = "sha256:" + ("b" * 64)
+    valid_id = "sha256:" + ("c" * 64)
+    repo = "harnyx/harnyx-subnet-sandbox"
+    rm_commands: list[list[str]] = []
+
+    image_metadata = {
+        current_id: {"Id": current_id, "RepoTags": [f"{repo}:finney"], "RepoDigests": [f"{repo}@sha256:{'1' * 64}"]},
+        malformed_id: {"Id": malformed_id, "RepoTags": "not-a-list", "RepoDigests": [f"{repo}@sha256:{'2' * 64}"]},
+        valid_id: {"Id": valid_id, "RepoTags": [], "RepoDigests": [f"{repo}@sha256:{'3' * 64}"]},
+    }
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if args == ["docker", "image", "inspect", "--format", "{{json .}}", current_id]:
+            return subprocess_completed(args, json.dumps(image_metadata[current_id]))
+        if args == ["docker", "images", "--filter", "dangling=true", "--no-trunc", "-q"]:
+            return subprocess_completed(args, "\n".join([malformed_id, valid_id]))
+        if args[:5] == ["docker", "image", "inspect", "--format", "{{json .}}"]:
+            lines = [json.dumps(image_metadata[image_id]) for image_id in args[5:] if image_id in image_metadata]
+            return subprocess_completed(args, "\n".join(lines))
+        if args[:3] == ["docker", "image", "rm"]:
+            rm_commands.append(args)
+            return subprocess_completed(args, f"Deleted: {args[-1]}\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    removed = manager.prune_dangling_images(current_image=current_id)
+
+    assert removed == (valid_id,)
+    assert rm_commands == [["docker", "image", "rm", valid_id]]
+
+

@@ -634,3 +634,76 @@ def test_running_sandbox_can_prepare_during_launch_and_shutdown_waits_for_both(
             queued.result(timeout=5)
     storage._docker_manager.start.assert_called_once()
     assert reclaim_entered.is_set()
+
+
+@pytest.mark.parametrize("prune_raises", [False, True])
+def test_recover_prunes_superseded_validator_image_after_replacing_helper(monkeypatch, prune_raises):
+    from harnyx_validator.infrastructure.artifact_storage import _Volume
+
+    storage = manager()
+    old_image_id = "sha256:old-validator-image"
+    labels = {
+        "ai.harnyx.artifact-storage": "harnyx-artifact-storage",
+        "ai.harnyx.artifact-storage.container": "old-owner",
+        "ai.harnyx.artifact-storage.started": "before",
+    }
+    previous_helper = _Container(
+        Id="old-helper",
+        Image=old_image_id,
+        State=_State(Running=True, StartedAt="before"),
+        Config=_Config(Labels=labels),
+    )
+    probe_slot = Slot(index=0, consumer="sandbox-storage-probe")
+    commands: list[tuple[str, ...]] = []
+
+    def container_lookup(name: str) -> _Container | None:
+        if name == "harnyx-artifact-storage-helper":
+            return previous_helper
+        return None
+
+    def run(*args: str, **kwargs: object) -> str:
+        del kwargs
+        commands.append(args)
+        if args[0] == "container" and args[1] == "ls":
+            return ""
+        return ""
+
+    def request(req: Request) -> Reply:
+        if req.action == "owner":
+            return Reply()
+        if req.action == "list":
+            return Reply(slots=[])
+        if req.action == "prepare":
+            return Reply(slots=[probe_slot])
+        if req.action == "device":
+            return Reply(loop_number=7)
+        return Reply()
+
+    monkeypatch.setattr(storage, "_container", container_lookup)
+    monkeypatch.setattr(
+        storage,
+        "_volume",
+        lambda name: _Volume(
+            Name=name,
+            Mountpoint="/var/lib/docker/volumes/backing/_data",
+            Labels={"ai.harnyx.artifact-storage": "harnyx-artifact-storage"},
+        )
+        if name == "harnyx-artifact-storage-backing"
+        else None,
+    )
+    monkeypatch.setattr(storage, "_run", run)
+    monkeypatch.setattr(storage, "_request", request)
+    monkeypatch.setattr(storage, "_reclaim", lambda _slot: None)
+    storage._docker_manager.cleanup_stale_sandbox_containers.return_value = True
+    if prune_raises:
+        storage._docker_manager.prune_dangling_images.side_effect = RuntimeError("docker image prune failed")
+
+    storage.recover(sandbox_labels={"app": "sandbox"}, sandbox_name_prefix="sandbox-")
+
+    assert ("rm", "-f", "old-helper") in commands
+    storage._docker_manager.prune_dangling_images.assert_called_once_with(
+        current_image="sha256:image",
+        extra_candidate_ids=(old_image_id,),
+    )
+    assert storage._ready is True
+

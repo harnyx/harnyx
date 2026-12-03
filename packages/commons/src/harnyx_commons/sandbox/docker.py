@@ -936,6 +936,34 @@ class _EngineCreateReply(BaseModel):
     warnings: list[str] | None = Field(default=None, alias="Warnings")
 
 
+class _DockerImageInspection(BaseModel):
+    identifier: str = Field(alias="Id", min_length=1)
+    repo_tags: list[str] | None = Field(default=None, alias="RepoTags")
+    repo_digests: list[str] | None = Field(default=None, alias="RepoDigests")
+
+    def repo_names(self) -> set[str]:
+        if not self.repo_digests:
+            return set()
+        repos: set[str] = set()
+        for entry in self.repo_digests:
+            repo, sep, _ = entry.partition("@")
+            if sep == "@" and repo.strip():
+                repos.add(repo.strip())
+        return repos
+
+    def is_dangling(self) -> bool:
+        if not self.repo_tags:
+            return True
+        return not any(tag and tag != "<none>:<none>" for tag in self.repo_tags)
+
+
+def _parse_image_inspection(raw_json: str) -> _DockerImageInspection:
+    parsed = json.loads(raw_json)
+    if isinstance(parsed, list) and len(parsed) == 1:
+        parsed = parsed[0]
+    return _DockerImageInspection.model_validate(parsed)
+
+
 class DockerSandboxManager(SandboxManager):
     """Launches sandbox containers using the Docker CLI."""
 
@@ -1407,6 +1435,112 @@ class DockerSandboxManager(SandboxManager):
         except Exception as exc:
             logger.warning("failed to remove stale sandbox gate volumes", exc_info=exc)
             return False
+
+    def prune_dangling_images(
+        self,
+        *,
+        current_image: str,
+        extra_candidate_ids: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Remove unreferenced dangling images from the same repository as ``current_image``.
+
+        Never removes ``current_image``, never removes tagged images, never removes images
+        from unrelated repositories, and never passes ``-f`` so images still used by any
+        running or stopped container are left intact.
+        """
+        try:
+            current_result = self._run_command(
+                [self._docker, "image", "inspect", "--format", "{{json .}}", current_image],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            current = _parse_image_inspection((current_result.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            logger.debug(
+                "skipping dangling image prune; current image inspect unavailable",
+                extra={"image": current_image},
+            )
+            return ()
+        current_image_id = current.identifier
+        target_repos = current.repo_names()
+        extra_id_set = {image_id for image_id in extra_candidate_ids if image_id and image_id != current_image_id}
+        if not target_repos and not extra_id_set:
+            return ()
+
+        try:
+            dangling_result = self._run_command(
+                [self._docker, "images", "--filter", "dangling=true", "--no-trunc", "-q"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("failed to list dangling docker images for pruning", exc_info=exc)
+            return ()
+
+        candidate_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_id in (*(dangling_result.stdout or "").splitlines(), *extra_candidate_ids):
+            image_id = raw_id.strip()
+            if not image_id or image_id == current_image_id or image_id in seen_ids:
+                continue
+            seen_ids.add(image_id)
+            candidate_ids.append(image_id)
+        if not candidate_ids:
+            return ()
+
+        try:
+            inspect_result = self._run_command(
+                [self._docker, "image", "inspect", "--format", "{{json .}}", *candidate_ids],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("failed to inspect candidate dangling docker images", exc_info=exc)
+            return ()
+
+        removed: list[str] = []
+        for line in (inspect_result.stdout or "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                candidate = _parse_image_inspection(stripped)
+            except ValueError:
+                logger.warning("skipping candidate docker image with invalid inspect metadata")
+                continue
+            image_id = candidate.identifier
+            if image_id == current_image_id or not candidate.is_dangling():
+                continue
+            if not ((candidate.repo_names() & target_repos) or image_id in extra_id_set):
+                continue
+            try:
+                self._run_command(
+                    [self._docker, "image", "rm", image_id],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError):
+                logger.debug(
+                    "skipped pruning dangling docker image in use or unavailable",
+                    extra={"image_id": image_id},
+                )
+                continue
+            removed.append(image_id)
+
+        if removed:
+            logger.info(
+                "pruned superseded dangling docker images",
+                extra={
+                    "current_image": current_image,
+                    "removed_count": len(removed),
+                    "removed_image_ids": removed,
+                },
+            )
+        return tuple(removed)
 
     def _stale_gate_volume_names(self, *, labels: Mapping[str, str]) -> list[str]:
         filters = [(_GATE_VOLUME_LABEL, "true"), *sorted(labels.items())]

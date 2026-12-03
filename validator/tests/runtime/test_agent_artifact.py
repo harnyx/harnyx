@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -10,7 +12,11 @@ from harnyx_commons.sandbox.agent_staging import MAX_AGENT_BYTES
 from harnyx_validator.application.dto.evaluation import ScriptArtifactSpec
 from harnyx_validator.infrastructure.tools.platform_client import PlatformClientError
 from harnyx_validator.runtime import agent_artifact as agent_artifact_mod
-from harnyx_validator.runtime.agent_artifact import ArtifactPreparationError, resolve_platform_agent_spec
+from harnyx_validator.runtime.agent_artifact import (
+    ArtifactPreparationError,
+    prune_stale_platform_agents,
+    resolve_platform_agent_spec,
+)
 
 
 class _FlakyPlatformClient:
@@ -134,3 +140,134 @@ def test_resolve_platform_agent_spec_maps_syntax_error_to_script_validation_fail
         )
 
     assert exc_info.value.error_code == "script_validation_failed"
+
+
+def test_prune_stale_platform_agents_protects_active_recent_and_refreshed_entries(
+    tmp_path: Path,
+) -> None:
+    stale_data = b"print('stale')\n"
+    active_data = b"print('active')\n"
+    reused_data = b"print('reused')\n"
+    recent_data = b"print('recent')\n"
+
+    def stage(data: bytes) -> str:
+        content_hash = hashlib.sha256(data).hexdigest()
+        resolve_platform_agent_spec(
+            batch_id=uuid4(),
+            artifact=_artifact(content_hash=content_hash, size_bytes=len(data)),
+            platform_client=_StaticPlatformClient(data=data),
+            state_dir=tmp_path,
+            container_root="/sandbox/state",
+        )
+        return content_hash
+
+    stale_hash = stage(stale_data)
+    active_hash = stage(active_data)
+    reused_hash = stage(reused_data)
+    recent_hash = stage(recent_data)
+
+    old_timestamp = (datetime.now(UTC) - timedelta(hours=48)).timestamp()
+    for content_hash in (stale_hash, active_hash, reused_hash):
+        agent_dir = tmp_path / "platform_agents" / content_hash
+        for entry in agent_dir.iterdir():
+            os.utime(entry, (old_timestamp, old_timestamp))
+        os.utime(agent_dir, (old_timestamp, old_timestamp))
+
+    # Re-resolving a previously stale staged artifact refreshes its mtime so it survives pruning.
+    stage(reused_data)
+
+    cutoff = datetime.now(UTC) - timedelta(hours=24)
+    removed = prune_stale_platform_agents(
+        state_dir=tmp_path,
+        cutoff=cutoff,
+        active_content_hashes=frozenset({active_hash}),
+    )
+
+    assert removed == (stale_hash,)
+    assert not (tmp_path / "platform_agents" / stale_hash).exists()
+    assert (tmp_path / "platform_agents" / active_hash / "agent.py").exists()
+    assert (tmp_path / "platform_agents" / reused_hash / "agent.py").exists()
+    assert (tmp_path / "platform_agents" / recent_hash / "agent.py").exists()
+
+
+def test_prune_stale_platform_agents_synchronizes_with_concurrent_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    data = b"print('race')\n"
+    content_hash = hashlib.sha256(data).hexdigest()
+    artifact = _artifact(content_hash=content_hash, size_bytes=len(data))
+    resolve_platform_agent_spec(
+        batch_id=uuid4(),
+        artifact=artifact,
+        platform_client=_StaticPlatformClient(data=data),
+        state_dir=tmp_path,
+        container_root="/sandbox/state",
+    )
+
+    agent_dir = tmp_path / "platform_agents" / content_hash
+    old_timestamp = (datetime.now(UTC) - timedelta(hours=48)).timestamp()
+    for entry in agent_dir.iterdir():
+        os.utime(entry, (old_timestamp, old_timestamp))
+    os.utime(agent_dir, (old_timestamp, old_timestamp))
+
+    prune_inspected = threading.Event()
+    allow_prune_delete = threading.Event()
+    original_latest_mtime = agent_artifact_mod._latest_mtime
+
+    def slow_latest_mtime(path: Path) -> datetime:
+        result = original_latest_mtime(path)
+        prune_inspected.set()
+        assert allow_prune_delete.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(agent_artifact_mod, "_latest_mtime", slow_latest_mtime)
+
+    prune_result: list[tuple[str, ...]] = []
+
+    def run_prune() -> None:
+        prune_result.append(
+            prune_stale_platform_agents(
+                state_dir=tmp_path,
+                cutoff=datetime.now(UTC) - timedelta(hours=24),
+                active_content_hashes=frozenset(),
+            )
+        )
+
+    prune_thread = threading.Thread(target=run_prune)
+    prune_thread.start()
+    assert prune_inspected.wait(timeout=5)
+
+    stage_result: list[Path] = []
+    stage_done = threading.Event()
+
+    def run_stage() -> None:
+        resolved = resolve_platform_agent_spec(
+            batch_id=uuid4(),
+            artifact=artifact,
+            platform_client=_StaticPlatformClient(data=data),
+            state_dir=tmp_path,
+            container_root="/sandbox/state",
+        )
+        stage_result.append(resolved.host_path)
+        stage_done.set()
+
+    stage_thread = threading.Thread(target=run_stage)
+    stage_thread.start()
+    # Staging must wait for the in-progress prune check+delete rather than reusing a dir about to be deleted.
+    assert not stage_done.wait(timeout=0.1)
+
+    allow_prune_delete.set()
+    prune_thread.join(timeout=5)
+    stage_thread.join(timeout=5)
+    assert not prune_thread.is_alive()
+    assert not stage_thread.is_alive()
+
+    assert prune_result == [(content_hash,)]
+    assert len(stage_result) == 1
+    assert stage_result[0].exists()
+    assert stage_result[0].read_bytes() == data
+
+

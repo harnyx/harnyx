@@ -37,6 +37,7 @@ class _Config(BaseModel):
 
 class _Container(BaseModel):
     identifier: str = Field(alias="Id")
+    image: str = Field(default="", alias="Image")
     state: _State = Field(alias="State")
     config: _Config = Field(alias="Config")
 
@@ -158,12 +159,15 @@ class ArtifactStorageSandboxManager:
         with self._lifecycle_lock, self._preparations:
             self._ready = False
             previous = self._container(self._helper)
+            previous_image_id: str | None = None
             if previous is not None:
                 labels = previous.config.labels or {}
                 self._owned(labels)
                 self._confirm_owner_ended(RuntimeOwner(
                     container_id=labels[f"{_LABEL}.container"], started_at=labels[f"{_LABEL}.started"],
                 ))
+                if previous.image and previous.image != self._identity.image_id:
+                    previous_image_id = previous.image
                 self._run("rm", "-f", previous.identifier)
             backing = self._volume(self._backing)
             if backing is None:
@@ -241,7 +245,21 @@ class ArtifactStorageSandboxManager:
                         self._run("rm", "-f", probe.consumer)
                     self._reclaim(probe)
                 self.stage = failed_stage
+            self._prune_superseded_validator_images(previous_image_id=previous_image_id)
             self._ready = True
+
+    def _prune_superseded_validator_images(self, *, previous_image_id: str | None) -> None:
+        extra_candidates = (previous_image_id,) if previous_image_id else ()
+        try:
+            self._docker_manager.prune_dangling_images(
+                current_image=self._identity.image_id,
+                extra_candidate_ids=extra_candidates,
+            )
+        except Exception:
+            logger.warning(
+                "failed pruning superseded dangling validator images during storage recovery",
+                exc_info=True,
+            )
 
     def _confirm_owner_ended(self, owner: RuntimeOwner) -> None:
         ids = self._run("container", "ls", "-aq", "--no-trunc", "--filter", f"id={owner.container_id}")

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import shutil
+import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -25,6 +28,7 @@ logger = logging.getLogger("harnyx_validator.agent_artifact")
 
 _FETCH_RETRY_ATTEMPTS = 3
 _FETCH_INITIAL_BACKOFF_SECONDS = 0.25
+_PLATFORM_AGENT_STAGING_LOCK = threading.Lock()
 
 
 class ArtifactPreparationError(RuntimeError):
@@ -182,14 +186,15 @@ def _stage_platform_agent(
     state_dir: Path,
     container_root: str,
 ) -> AgentArtifact:
-    artifact = stage_agent_source(
-        state_dir=state_dir,
-        container_root=container_root,
-        namespace="platform_agents",
-        key=content_hash,
-        data=data,
-        max_bytes=MAX_AGENT_BYTES,
-    )
+    with _PLATFORM_AGENT_STAGING_LOCK:
+        artifact = stage_agent_source(
+            state_dir=state_dir,
+            container_root=container_root,
+            namespace="platform_agents",
+            key=content_hash,
+            data=data,
+            max_bytes=MAX_AGENT_BYTES,
+        )
     if artifact.content_hash != content_hash:
         raise RuntimeError(
             "platform agent sha256 mismatch after staging "
@@ -220,10 +225,80 @@ def create_platform_agent_resolver(
     return resolver
 
 
+def _latest_mtime(path: Path) -> datetime:
+    latest = path.stat().st_mtime
+    for child in path.rglob("*"):
+        try:
+            latest = max(latest, child.stat().st_mtime)
+        except OSError:
+            continue
+    return datetime.fromtimestamp(latest, tz=UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def prune_stale_platform_agents(
+    *,
+    state_dir: Path,
+    cutoff: datetime,
+    active_content_hashes: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Remove staged platform agent directories older than ``cutoff`` unless active."""
+    root = state_dir / "platform_agents"
+    if not root.exists():
+        return ()
+
+    normalized_cutoff = _as_utc(cutoff)
+    removed: list[str] = []
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_dir() or child.name in active_content_hashes:
+            continue
+        with _PLATFORM_AGENT_STAGING_LOCK:
+            if not child.exists() or child.is_symlink() or not child.is_dir():
+                continue
+            try:
+                latest = _latest_mtime(child)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning(
+                    "Failed inspecting staged platform agent directory for pruning",
+                    extra={"path": str(child)},
+                    exc_info=exc,
+                )
+                continue
+            if latest > normalized_cutoff:
+                continue
+            try:
+                shutil.rmtree(child)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning(
+                    "Failed pruning stale staged platform agent directory",
+                    extra={"path": str(child)},
+                    exc_info=exc,
+                )
+                continue
+            removed.append(child.name)
+
+    if removed:
+        logger.info(
+            "Pruned stale platform agent directories",
+            extra={"removed_count": len(removed), "state_dir": str(state_dir)},
+        )
+    return tuple(removed)
+
+
 __all__ = [
     "AgentArtifact",
     "ArtifactPreparationError",
     "MAX_AGENT_BYTES",
     "create_platform_agent_resolver",
+    "prune_stale_platform_agents",
     "resolve_platform_agent_spec",
 ]
