@@ -200,7 +200,7 @@ async def test_workspace_volume_lifecycle_in_real_container(sandbox_launcher) ->
     )
     inspected = json.loads(run("inspect", deployment.identifier))[0]
     volume = next(m["Name"] for m in inspected["Mounts"] if m["Destination"] == "/sandbox/queries")
-    state = next(m for m in inspected["Mounts"] if m["Destination"] != "/sandbox/queries")
+    state = next(m for m in inspected["Mounts"] if m["Destination"] not in {"/sandbox/queries", "/gate"})
     manager = DockerSandboxManager(docker_binary=docker)
     results = await asyncio.gather(*(
         deployment.client.invoke(

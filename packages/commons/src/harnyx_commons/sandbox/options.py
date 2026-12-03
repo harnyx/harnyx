@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from typing import Final
 
 CONTROL_TOKEN_HEADER = "x-sandbox-control-token"  # noqa: S105
 CONTROL_TOKEN_ENV = "SANDBOX_CONTROL_TOKEN"  # noqa: S105
 
 DEFAULT_TOKEN_HEADER = "x-platform-token"  # noqa: S105
 HOST_CONTAINER_URL_HEADER = "x-host-container-url"
+DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB: Final[tuple[int, ...]] = (384, 384, 384)
+MAX_QUERY_CGROUP_SLOTS: Final[int] = 10
 
 
 @dataclass(frozen=True)
@@ -80,9 +83,21 @@ class SandboxOptions:
     labels: Mapping[str, str] = field(default_factory=dict)
     include_container_logs: bool = True
     block_io_limits: BlockIOLimits | None = None
+    query_memory_limits_mib: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.query_memory_limits_mib is not None:
+            if not (1 <= len(self.query_memory_limits_mib) <= MAX_QUERY_CGROUP_SLOTS):
+                raise ValueError(
+                    f"query_memory_limits_mib must contain between 1 and {MAX_QUERY_CGROUP_SLOTS} entries"
+                )
+            if any(limit <= 0 for limit in self.query_memory_limits_mib):
+                raise ValueError("query_memory_limits_mib entries must be positive MiB")
 
 
 __all__ = [
+    "DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB",
+    "MAX_QUERY_CGROUP_SLOTS",
     "ReadonlyVolumeSubpathMount",
     "SandboxOptions",
     "DEFAULT_TOKEN_HEADER",

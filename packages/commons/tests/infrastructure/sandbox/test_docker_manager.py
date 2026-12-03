@@ -1069,3 +1069,490 @@ def test_limited_launch_timeout_retains_cleanup_identity_and_redacts_credentials
     assert secret not in str(caught.value.__cause__)
     assert secret not in str(caught.value.__cause__.stderr)
     assert secret not in str(caught.value.__cause__.cmd)
+
+
+def _resource_response(payload: dict[str, object]) -> httpx.Response:
+    return httpx.Response(200, json=payload, request=httpx.Request("GET", "http://sandbox.local/resources"))
+
+
+def test_scoped_leaf_oom_classifier_accounts_isolated_events_and_fails_safe() -> None:
+    responses: list[httpx.Response | Exception] = [
+        # First isolated leaf OOM: docker_event consumes 1 of 1 -> isolated (False).
+        _resource_response({"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 1}),
+        # Sticky Docker inspect OOMKilled=true while leaf_oom_count > 0 -> isolated (False).
+        _resource_response({"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 1}),
+        # Two concurrent leaf OOMs bump leaf_oom_count to 3: two docker_events consume 2 then 3 -> False, False.
+        _resource_response({"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 3}),
+        _resource_response({"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 3}),
+        # Excess/unexplained 4th docker_event while leaf_oom_count stays 3 -> fail safe (True) after retries!
+        *[
+            _resource_response({"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 3})
+            for _ in range(docker_module._DOCKER_OOM_SCOPE_RETRIES)
+        ],
+    ]
+    iterator = iter(responses)
+
+    def fake_get(_url: str, **_kwargs: object) -> httpx.Response:
+        item = next(iterator)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    classifier = docker_module._ScopedLeafOOMClassifier(
+        base_url="http://sandbox.local",
+        control_token="token",  # noqa: S106 - test credential
+        http_get=fake_get,
+        sleep=lambda _seconds: None,
+    )
+    assert classifier("docker_event") is False
+    assert classifier("docker_inspect") is False
+    assert classifier("docker_event") is False
+    assert classifier("docker_event") is False
+    assert classifier("docker_event") is True
+
+
+@pytest.mark.parametrize(
+    ("source", "reply"),
+    [
+        (
+            "docker_inspect",
+            _resource_response(
+                {"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 0}
+            ),
+        ),
+        (
+            "docker_inspect",
+            _resource_response(
+                {"counter_status": "ready", "oom_kill_count": 0, "draining": True, "leaf_oom_count": 1}
+            ),
+        ),
+        (
+            "docker_inspect",
+            _resource_response(
+                {"counter_status": "unavailable", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 1}
+            ),
+        ),
+        (
+            "docker_event",
+            _resource_response(
+                {"counter_status": "ready", "oom_kill_count": 1, "draining": False, "leaf_oom_count": 1}
+            ),
+        ),
+        ("docker_event", httpx.ConnectError("supervisor died")),
+    ],
+)
+def test_scoped_leaf_oom_classifier_fails_safe_on_unattributed_or_unavailable_state(
+    source: str,
+    reply: httpx.Response | Exception,
+) -> None:
+    def fake_get(_url: str, **_kwargs: object) -> httpx.Response:
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    classifier = docker_module._ScopedLeafOOMClassifier(
+        base_url="http://sandbox.local",
+        control_token="token",  # noqa: S106 - test credential
+        http_get=fake_get,
+        sleep=lambda _seconds: None,
+    )
+    assert classifier(source) is True  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("image_label", "query_limits"),
+    [
+        (None, (384, 384, 384)),
+        ("v1", (384, 384, 384)),
+        ("v1", None),
+        ("v99", (384, 384, 384)),
+    ],
+)
+def test_evaluation_image_capability_detection_and_helper_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+    image_label: str | None,
+    query_limits: tuple[int, ...] | None,
+) -> None:
+    from harnyx_miner_sdk.sandbox_protocol import (
+        EVALUATION_RESOURCE_POLICY_ENV,
+        QUERY_CGROUP_ISOLATION_ENV,
+        QUERY_CGROUP_ISOLATION_LABEL,
+    )
+
+    full_id = "a" * 64
+    immutable_image_id = "sha256:" + ("b" * 64)
+    commands: list[list[str]] = []
+
+    class FakeEventsProcess:
+        def __init__(self) -> None:
+            import io
+
+            self.stdout = io.StringIO("")
+            self._terminated = False
+
+        def poll(self) -> int | None:
+            return 0 if self._terminated else None
+
+        def terminate(self) -> None:
+            self._terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        commands.append(list(args))
+        if args[:3] == ["docker", "image", "inspect"]:
+            labels = {} if image_label is None else {QUERY_CGROUP_ISOLATION_LABEL: image_label}
+            return subprocess_completed(args, json.dumps({"Id": immutable_image_id, "Config": {"Labels": labels}}))
+        if args[:3] == ["docker", "volume", "create"]:
+            return subprocess_completed(args, args[-1] + "\n")
+        if args[:3] == ["docker", "volume", "rm"]:
+            return subprocess_completed(args, args[-1] + "\n")
+        if args[:2] == ["docker", "run"] and "-d" in args:
+            return subprocess_completed(args, full_id + "\n")
+        if args[:2] == ["docker", "run"] and "cat" in args:
+            return subprocess_completed(args, f"0::/docker/{full_id}\n")
+        if args[:2] == ["docker", "run"] and "harnyx_sandbox.sandbox.cgroup_provision" in args:
+            return subprocess_completed(args, "")
+        if args[:2] == ["docker", "inspect"] and "{{.State.OOMKilled}}" in args:
+            return subprocess_completed(args, "false\n")
+        if args[:2] == ["docker", "inspect"]:
+            inspect_payload = {"Id": full_id, "State": {"Running": True, "Status": "running"}}
+            return subprocess_completed(args, json.dumps(inspect_payload))
+        if args[:2] in (["docker", "stop"], ["docker", "rm"]):
+            return subprocess_completed(args, "")
+        raise AssertionError(f"unexpected command: {args}")
+
+    class ResourceClient(DummyClient):
+        def __init__(self, base_url: str, host_container_url: str | None) -> None:
+            super().__init__(base_url, host_container_url)
+            self.close_observer = None
+
+        def configure_resources(self, observe, close_observer, reconcile=None) -> None:
+            del observe, reconcile
+            self.close_observer = close_observer
+
+        def close(self) -> None:
+            if self.close_observer is not None:
+                self.close_observer()
+            super().close()
+
+    observed_scope_events: list[object] = []
+    orig_obs = docker_module._DockerOOMObservation
+
+    def capture_obs(*args: object, **kwargs: object):
+        observed_scope_events.append(kwargs.get("scope_event"))
+        return orig_obs(*args, **kwargs)
+
+    monkeypatch.setattr(docker_module, "_DockerOOMObservation", capture_obs)
+    monkeypatch.setattr(
+        docker_module.httpx,
+        "get",
+        lambda url, **_kw: _resource_response(
+            {"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 0}
+        ),
+    )
+
+    manager = DockerSandboxManager(
+        docker_binary="docker",
+        host="127.0.0.1",
+        command_runner=runner,
+        client_factory=lambda base_url, host_url, _token: ResourceClient(base_url, host_url),
+        log_runner=lambda *args, **kwargs: FakeEventsProcess(),
+    )
+    options = SandboxOptions(
+        image="harnyx/harnyx-subnet-sandbox:testnet",
+        container_name="harnyx-sandbox-test",
+        pull_policy="never",
+        host_port=9000,
+        host_container_url=_HOST_CONTAINER_URL,
+        env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+        labels={"harnyx.sandbox.managed": "true", "harnyx.sandbox.owner": "validator"},
+        query_memory_limits_mib=query_limits,
+    )
+
+    if image_label == "v99":
+        with pytest.raises(RuntimeError, match="unsupported sandbox query cgroup isolation mode"):
+            manager.start(options)
+        assert not any(cmd[:2] == ["docker", "run"] for cmd in commands)
+        assert not any(cmd[:3] == ["docker", "volume", "create"] for cmd in commands)
+        return
+
+    deployment = manager.start(options)
+    try:
+        run_cmd = next(cmd for cmd in commands if cmd[:2] == ["docker", "run"] and "-d" in cmd)
+        if query_limits is None:
+            assert run_cmd[-1] == "harnyx/harnyx-subnet-sandbox:testnet"
+            assert deployment.gate_volume is None
+            assert observed_scope_events == [None]
+            assert f"{QUERY_CGROUP_ISOLATION_ENV}=1" not in run_cmd
+            assert "--cgroupns" not in run_cmd
+            assert not any("cgroup_provision" in " ".join(cmd) for cmd in commands)
+        elif image_label is None:
+            assert run_cmd[-1] == immutable_image_id
+            assert deployment.gate_volume is None
+            assert observed_scope_events == [None]
+            assert f"{QUERY_CGROUP_ISOLATION_ENV}=1" not in run_cmd
+            assert "--cgroupns" not in run_cmd
+            assert not any("cgroup_provision" in " ".join(cmd) for cmd in commands)
+        else:
+            assert run_cmd[-1] == immutable_image_id
+            assert deployment.gate_volume == "harnyx-sandbox-test-gate"
+            assert isinstance(observed_scope_events[0], docker_module._ScopedLeafOOMClassifier)
+            assert f"{QUERY_CGROUP_ISOLATION_ENV}=1" in run_cmd
+            assert run_cmd[run_cmd.index("--cgroupns") + 1] == "private"
+            assert any("type=volume,src=harnyx-sandbox-test-gate,dst=/gate,volume-nocopy" in arg for arg in run_cmd)
+            init_cmd = next(cmd for cmd in commands if "harnyx_sandbox.sandbox.cgroup_provision" in cmd)
+            assert init_cmd[init_cmd.index("--user") + 1] == "0"
+            assert init_cmd[init_cmd.index("--cap-drop") + 1] == "ALL"
+            assert init_cmd[init_cmd.index("--network") + 1] == "none"
+            assert "--read-only" in init_cmd
+            assert f"type=bind,src=/sys/fs/cgroup/docker/{full_id},dst=/target" in init_cmd
+            assert "type=volume,src=harnyx-sandbox-test-gate,dst=/gate,volume-nocopy" in init_cmd
+            assert init_cmd[-3:] == ["384", "384", "384"]
+            assert immutable_image_id in init_cmd
+    finally:
+        assert manager.stop(deployment) is True
+    if image_label == "v1" and query_limits is not None:
+        assert ["docker", "volume", "rm", "harnyx-sandbox-test-gate"] in commands
+
+
+def test_oom_observation_close_interrupts_scoped_classifier_retries_without_race() -> None:
+    import os
+    import threading
+
+    stop_event = threading.Event()
+    entered_retry = threading.Event()
+    attempts = 0
+
+    def fake_get(_url: str, **_kwargs: object) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        entered_retry.set()
+        return _resource_response(
+            {"counter_status": "ready", "oom_kill_count": 0, "draining": False, "leaf_oom_count": 0}
+        )
+
+    class BlockingEventsProcess:
+        def __init__(self) -> None:
+            self.r_fd, self.w_fd = os.pipe()
+            self.stdout = os.fdopen(self.r_fd, "r", encoding="utf-8")
+            self._terminated = False
+            os.write(self.w_fd, b"oom\n")
+
+        def poll(self) -> int | None:
+            return 0 if self._terminated else None
+
+        def terminate(self) -> None:
+            if not self._terminated:
+                self._terminated = True
+                os.close(self.w_fd)
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    classifier = docker_module._ScopedLeafOOMClassifier(
+        base_url="http://sandbox.local",
+        control_token="token",  # noqa: S106 - test credential
+        http_get=fake_get,
+        stop_event=stop_event,
+    )
+    obs = docker_module._DockerOOMObservation(
+        "docker",
+        "cid",
+        lambda *args, **kwargs: subprocess_completed(args[0], "false\n"),
+        lambda *args, **kwargs: BlockingEventsProcess(),  # type: ignore[arg-type,return-value]
+        scope_event=classifier,
+        stop_event=stop_event,
+    )
+    assert entered_retry.wait(2.0)
+    obs.close()
+    assert stop_event.is_set()
+    assert attempts < docker_module._DOCKER_OOM_SCOPE_RETRIES
+
+
+def test_launch_failure_with_unconfirmed_gate_volume_removal_raises_sandbox_start_error() -> None:
+    from harnyx_miner_sdk.sandbox_protocol import EVALUATION_RESOURCE_POLICY_ENV, QUERY_CGROUP_ISOLATION_LABEL
+
+    immutable_image_id = "sha256:" + ("c" * 64)
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess_completed(
+                args,
+                json.dumps({"Id": immutable_image_id, "Config": {"Labels": {QUERY_CGROUP_ISOLATION_LABEL: "v1"}}}),
+            )
+        if args[:3] == ["docker", "volume", "create"]:
+            return subprocess_completed(args, "harnyx-sandbox-fail-gate\n")
+        if args[:2] == ["docker", "run"]:
+            raise subprocess.CalledProcessError(125, args, stderr="cgroupns rejected")
+        if args[:3] == ["docker", "volume", "rm"]:
+            raise subprocess.CalledProcessError(1, args, stderr="volume busy")
+        if args[:3] == ["docker", "volume", "ls"]:
+            return subprocess_completed(args, "harnyx-sandbox-fail-gate\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    options = SandboxOptions(
+        image="harnyx/harnyx-subnet-sandbox:testnet",
+        container_name="harnyx-sandbox-fail",
+        pull_policy="never",
+        host_port=9000,
+        host_container_url=_HOST_CONTAINER_URL,
+        env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+        query_memory_limits_mib=(384, 384, 384),
+    )
+    with pytest.raises(SandboxStartError) as exc_info:
+        manager.start(options)
+    assert exc_info.value.unremoved_deployment.gate_volume == "harnyx-sandbox-fail-gate"
+
+
+def test_cgroup_provision_failure_raises_setup_error_after_confirmed_cleanup() -> None:
+    from harnyx_commons.sandbox.docker import CgroupIsolationSetupError
+    from harnyx_miner_sdk.sandbox_protocol import EVALUATION_RESOURCE_POLICY_ENV, QUERY_CGROUP_ISOLATION_LABEL
+
+    full_id = "d" * 64
+    immutable_image_id = "sha256:" + ("e" * 64)
+    commands: list[list[str]] = []
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        commands.append(list(args))
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess_completed(
+                args,
+                json.dumps({"Id": immutable_image_id, "Config": {"Labels": {QUERY_CGROUP_ISOLATION_LABEL: "v1"}}}),
+            )
+        if args[:3] == ["docker", "volume", "create"]:
+            return subprocess_completed(args, args[-1] + "\n")
+        if args[:2] == ["docker", "run"] and "-d" in args:
+            return subprocess_completed(args, full_id + "\n")
+        if args[:2] == ["docker", "inspect"]:
+            return subprocess_completed(
+                args,
+                json.dumps({"Id": full_id, "State": {"Running": True, "Status": "running"}}),
+            )
+        if args[:2] == ["docker", "run"] and "cat" in args:
+            return subprocess_completed(args, f"0::/docker/{full_id}\n")
+        if args[:2] == ["docker", "run"] and "harnyx_sandbox.sandbox.cgroup_provision" in args:
+            raise subprocess.CalledProcessError(1, args, stderr="memory.swap.max not found")
+        if args[:2] in (["docker", "stop"], ["docker", "rm"], ["docker", "logs"]):
+            return subprocess_completed(args, "")
+        if args[:3] == ["docker", "volume", "rm"]:
+            return subprocess_completed(args, args[-1] + "\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    options = SandboxOptions(
+        image="harnyx/harnyx-subnet-sandbox:testnet",
+        container_name="harnyx-sandbox-init-fail",
+        pull_policy="never",
+        host_port=9000,
+        host_container_url=_HOST_CONTAINER_URL,
+        env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+        query_memory_limits_mib=(384, 384, 384),
+    )
+    with pytest.raises(CgroupIsolationSetupError) as exc_info:
+        manager.start(options)
+    assert exc_info.value.stage == "cgroup_init"
+    assert ["docker", "volume", "rm", "harnyx-sandbox-init-fail-gate"] in commands
+
+
+def test_cleanup_stale_gate_volumes_intersects_owner_labels() -> None:
+    commands: list[list[str]] = []
+    removed = False
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        nonlocal removed
+        del kwargs
+        commands.append(list(args))
+        if args[:3] == ["docker", "volume", "ls"]:
+            if removed:
+                return subprocess_completed(args, "")
+            if "label=harnyx.sandbox.gate=true" in args:
+                return subprocess_completed(args, "vol-a\nvol-other\n")
+            return subprocess_completed(args, "vol-a\n")
+        if args == ["docker", "volume", "rm", "vol-a"]:
+            removed = True
+            return subprocess_completed(args, "vol-a\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", command_runner=runner)
+    assert manager.cleanup_stale_gate_volumes(labels={"harnyx.sandbox.owner": "validator"}) is True
+    assert ["docker", "volume", "rm", "vol-a"] in commands
+
+
+def test_gate_volume_create_failure_cleans_up_before_raising_setup_error() -> None:
+    from harnyx_commons.sandbox.docker import CgroupIsolationSetupError
+    from harnyx_miner_sdk.sandbox_protocol import EVALUATION_RESOURCE_POLICY_ENV, QUERY_CGROUP_ISOLATION_LABEL
+
+    immutable_image_id = "sha256:" + ("f" * 64)
+    commands: list[list[str]] = []
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        commands.append(list(args))
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess_completed(
+                args,
+                json.dumps({"Id": immutable_image_id, "Config": {"Labels": {QUERY_CGROUP_ISOLATION_LABEL: "v1"}}}),
+            )
+        if args[:3] == ["docker", "volume", "create"]:
+            raise subprocess.TimeoutExpired(args, timeout=120.0)
+        if args[:3] == ["docker", "volume", "rm"]:
+            return subprocess_completed(args, "harnyx-sandbox-vol-timeout-gate\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    options = SandboxOptions(
+        image="harnyx/harnyx-subnet-sandbox:testnet",
+        container_name="harnyx-sandbox-vol-timeout",
+        pull_policy="never",
+        host_port=9000,
+        host_container_url=_HOST_CONTAINER_URL,
+        env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+        query_memory_limits_mib=(384, 384, 384),
+    )
+    with pytest.raises(CgroupIsolationSetupError) as exc_info:
+        manager.start(options)
+    assert exc_info.value.stage == "gate_volume_create"
+    assert ["docker", "volume", "rm", "harnyx-sandbox-vol-timeout-gate"] in commands
+
+
+def test_gate_volume_create_failure_with_unconfirmed_cleanup_raises_sandbox_start_error() -> None:
+    from harnyx_miner_sdk.sandbox_protocol import EVALUATION_RESOURCE_POLICY_ENV, QUERY_CGROUP_ISOLATION_LABEL
+
+    immutable_image_id = "sha256:" + ("1" * 64)
+
+    def runner(args: list[str], **kwargs: object) -> CompletedProcess[str]:
+        del kwargs
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess_completed(
+                args,
+                json.dumps({"Id": immutable_image_id, "Config": {"Labels": {QUERY_CGROUP_ISOLATION_LABEL: "v1"}}}),
+            )
+        if args[:3] == ["docker", "volume", "create"]:
+            raise subprocess.TimeoutExpired(args, timeout=120.0)
+        if args[:3] == ["docker", "volume", "rm"]:
+            raise subprocess.CalledProcessError(1, args, stderr="daemon unavailable")
+        if args[:3] == ["docker", "volume", "ls"]:
+            return subprocess_completed(args, "harnyx-sandbox-vol-leak-gate\n")
+        raise AssertionError(f"unexpected command: {args}")
+
+    manager = DockerSandboxManager(docker_binary="docker", host="127.0.0.1", command_runner=runner)
+    options = SandboxOptions(
+        image="harnyx/harnyx-subnet-sandbox:testnet",
+        container_name="harnyx-sandbox-vol-leak",
+        pull_policy="never",
+        host_port=9000,
+        host_container_url=_HOST_CONTAINER_URL,
+        env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+        query_memory_limits_mib=(384, 384, 384),
+    )
+    with pytest.raises(SandboxStartError) as exc_info:
+        manager.start(options)
+    assert exc_info.value.unremoved_deployment.gate_volume == "harnyx-sandbox-vol-leak-gate"

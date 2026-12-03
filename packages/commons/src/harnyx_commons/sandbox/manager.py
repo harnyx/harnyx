@@ -18,6 +18,7 @@ class SandboxDeployment:
     base_url: str | None = None
     log_stream_id: str | None = None
     stop_timeout_seconds: int | None = None
+    gate_volume: str | None = None
 
 
 class SandboxStartError(RuntimeError):

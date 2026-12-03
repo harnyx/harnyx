@@ -116,6 +116,7 @@ def build_sandbox_options(
     host_container_url: str | None = None,
     labels: Mapping[str, str] | None = None,
     security: ContainerSecurity = CONTAINER_SECURITY,
+    query_memory_limits_mib: tuple[int, ...] | None = None,
 ) -> SandboxOptions:
     """Build hardened sandbox options shared by platform and validator."""
 
@@ -156,6 +157,7 @@ def build_sandbox_options(
         ulimits=CONTAINER_SECURITY.ulimits,
         extra_args=security.extra_args,
         labels=labels or {},
+        query_memory_limits_mib=query_memory_limits_mib,
     )
 
 

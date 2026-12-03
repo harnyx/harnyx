@@ -16,8 +16,8 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -52,6 +52,9 @@ from harnyx_commons.sandbox.options import (
 from harnyx_miner_sdk.sandbox_headers import WORKSPACE_RELEASED_HEADER
 from harnyx_miner_sdk.sandbox_protocol import (
     EVALUATION_RESOURCE_POLICY_ENV,
+    QUERY_CGROUP_ISOLATION_ENV,
+    QUERY_CGROUP_ISOLATION_LABEL,
+    QUERY_CGROUP_ISOLATION_V1,
     SANDBOX_OOM_AFFECTED,
     SANDBOX_OOM_DRAINING,
     SandboxAdmission,
@@ -62,6 +65,14 @@ from harnyx_miner_sdk.tools.time_budget import ExecutionTimeBudgetDTO
 logger = logging.getLogger(__name__)
 
 _MOUNTINFO_CONTAINER_ID_PATTERN = re.compile(r"/containers/([0-9a-f]{12,64})/(?:hostname|hosts|resolv\.conf)(?:\s|$)")
+_HEX_CONTAINER_ID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_GATE_VOLUME_LABEL = "harnyx.sandbox.gate"
+_CGROUP_PROVISION_MODULE = "harnyx_sandbox.sandbox.cgroup_provision"
+_CGROUP_START_POLL_ATTEMPTS = 450
+_CGROUP_START_POLL_SLEEP_SECONDS = 0.09
+_DOCKER_OOM_SCOPE_RETRIES = 5
+_DOCKER_OOM_SCOPE_RETRY_SLEEP_SECONDS = 0.05
+_DOCKER_OOM_SCOPE_HTTP_TIMEOUT_SECONDS = 0.5
 _NON_SENSITIVE_DIAGNOSTIC_ENV_KEYS = frozenset({"SANDBOX_HOST", "SANDBOX_PORT"})
 _SANDBOX_ENTRYPOINT_CONNECT_ATTEMPTS = 2
 _SANDBOX_RESPONSE_HEADROOM_SECONDS = 10.0
@@ -70,6 +81,14 @@ _CONTAINER_IP_READY_POLL_INTERVAL_SECONDS = 0.1
 _IMAGE_PULL_ATTEMPTS = 3
 _IMAGE_PULL_INITIAL_BACKOFF_SECONDS = 1.0
 _RETRYABLE_SANDBOX_ENTRYPOINT_CONNECTION_NOT_ESTABLISHED_ERRORS = (httpx.ConnectError,)
+
+
+class CgroupIsolationSetupError(RuntimeError):
+    """Per-query cgroup v2 setup failed and temporary container resources were cleanly removed."""
+
+    def __init__(self, stage: str, message: str) -> None:
+        super().__init__(message)
+        self.stage = stage
 
 
 class _ContainerIpNotReadyError(RuntimeError):
@@ -97,6 +116,87 @@ class _UnreadySandboxClient(SandboxClient):
         return None
 
 
+_OOMEventSource = Literal["docker_event", "docker_inspect"]
+
+
+class _ScopedLeafOOMClassifier:
+    """Distinguish cleanly isolated leaf OOMs from container-wide OOM events.
+
+    Returns True when the OOM must drain the container (fail safe), and False
+    only when the supervisor's trusted /resources endpoint proves the event is
+    accounted for by a clean per-query leaf OOM.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        control_token: str,
+        http_get: Callable[..., httpx.Response] = httpx.get,
+        sleep: Callable[[float], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self._url = base_url + "/resources"
+        self._headers = {CONTROL_TOKEN_HEADER: control_token}
+        self._http_get = http_get
+        self._sleep = sleep
+        self._stop_event = stop_event or threading.Event()
+        self._lock = threading.Lock()
+        self._accounted_leaf_ooms = 0
+
+    def _fetch_status(self) -> SandboxResourceStatus | None:
+        if self._stop_event.is_set():
+            return None
+        try:
+            response = self._http_get(
+                self._url,
+                headers=self._headers,
+                timeout=_DOCKER_OOM_SCOPE_HTTP_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return SandboxResourceStatus.model_validate_json(response.content)
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    def _wait_retry(self) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if self._sleep is not None:
+            self._sleep(_DOCKER_OOM_SCOPE_RETRY_SLEEP_SECONDS)
+            return self._stop_event.is_set()
+        return self._stop_event.wait(_DOCKER_OOM_SCOPE_RETRY_SLEEP_SECONDS)
+
+    def __call__(self, source: _OOMEventSource) -> bool:
+        with self._lock:
+            if self._stop_event.is_set():
+                return True
+            if source == "docker_inspect":
+                status = self._fetch_status()
+                if status is None:
+                    return True
+                if status.counter_status != "ready" or status.draining or status.oom_kill_count > 0:
+                    return True
+                # Docker's State.OOMKilled stays sticky true after an isolated leaf OOM,
+                # so it is safe to ignore only when at least one isolated leaf OOM occurred.
+                return status.leaf_oom_count == 0
+
+            for attempt in range(_DOCKER_OOM_SCOPE_RETRIES):
+                if self._stop_event.is_set():
+                    return True
+                status = self._fetch_status()
+                if status is None:
+                    return True
+                if status.counter_status != "ready" or status.draining or status.oom_kill_count > 0:
+                    return True
+                if status.leaf_oom_count > self._accounted_leaf_ooms:
+                    self._accounted_leaf_ooms += 1
+                    return False
+                if attempt + 1 < _DOCKER_OOM_SCOPE_RETRIES and self._wait_retry():
+                    return True
+            # Excess or unexplained Docker OOM event without a matching isolated leaf OOM.
+            return True
+
+
 class _DockerOOMObservation:
     """Positive daemon evidence retained until the deployment client is closed."""
 
@@ -106,9 +206,14 @@ class _DockerOOMObservation:
         container: str,
         run: Callable[..., subprocess.CompletedProcess[str]],
         popen: Callable[..., subprocess.Popen[str]],
+        scope_event: Callable[[_OOMEventSource], bool] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._docker, self._container, self._run = docker, container, run
         self.oom_seen = False
+        self._scope_event = scope_event
+        self._stop_event = stop_event or threading.Event()
+        self._lock = threading.Lock()
         self._process = popen(
             [
                 docker,
@@ -129,6 +234,11 @@ class _DockerOOMObservation:
         self._thread = threading.Thread(target=self._read, name="sandbox-oom", daemon=True)
         self._thread.start()
 
+    def _should_record_oom(self, source: _OOMEventSource) -> bool:
+        if self._scope_event is None:
+            return True
+        return self._scope_event(source)
+
     def check_ready(self) -> None:
         if self.refresh() is None or self._process.poll() is not None:
             raise RuntimeError("sandbox external OOM observation unavailable")
@@ -136,9 +246,18 @@ class _DockerOOMObservation:
     def _read(self) -> None:
         assert self._process.stdout is not None
         for line in self._process.stdout:
+            if self._stop_event.is_set():
+                break
             if line.strip() == "oom":
-                self.oom_seen = True
-                logger.warning("sandbox OOM observed", extra={"container": self._container, "source": "docker_event"})
+                with self._lock:
+                    if self._stop_event.is_set():
+                        break
+                    if not self.oom_seen and self._should_record_oom("docker_event"):
+                        self.oom_seen = True
+                        logger.warning(
+                            "sandbox OOM observed",
+                            extra={"container": self._container, "source": "docker_event"},
+                        )
 
     def observe(self) -> bool | None:
         if self.oom_seen:
@@ -159,14 +278,20 @@ class _DockerOOMObservation:
         except (OSError, subprocess.SubprocessError):
             return None
         value = result.stdout.strip()
-        if value == "true" and not self.oom_seen:
-            self.oom_seen = True
-            logger.warning("sandbox OOM observed", extra={"container": self._container, "source": "docker_inspect"})
+        if value == "true":
+            with self._lock:
+                if not self.oom_seen and self._should_record_oom("docker_inspect"):
+                    self.oom_seen = True
+                    logger.warning(
+                        "sandbox OOM observed",
+                        extra={"container": self._container, "source": "docker_inspect"},
+                    )
         if value not in {"true", "false"}:
             return None
         return True if self.oom_seen else self.observe()
 
     def close(self) -> None:
+        self._stop_event.set()
         if self._process.poll() is None:
             self._process.terminate()
             try:
@@ -850,31 +975,137 @@ class DockerSandboxManager(SandboxManager):
         options = replace(options, env={**options.env, CONTROL_TOKEN_ENV: secrets.token_urlsafe(32)})
         self._validate_options(options)
 
-        container_id = self._launch_container(options)
+        evaluation_policy = options.env.get(EVALUATION_RESOURCE_POLICY_ENV) == "1"
+        isolation_mode: str | None = None
+        resolved_image_id: str | None = None
+        gate_volume: str | None = None
+        query_limits: tuple[int, ...] | None = None
+        use_query_cgroup = False
+        launch_options = options
+        pulled_for_inspect = False
+
+        if evaluation_policy and options.query_memory_limits_mib is not None:
+            resolved_image_id, isolation_mode = self.inspect_image_query_cgroup_mode(
+                options,
+                pull_if_required=True,
+            )
+            pulled_for_inspect = True
+            launch_options = replace(options, image=resolved_image_id)
+            if isolation_mode == QUERY_CGROUP_ISOLATION_V1:
+                use_query_cgroup = True
+                query_limits = options.query_memory_limits_mib
+                gate_volume = f"{options.container_name}-gate"
+                try:
+                    self._create_gate_volume(gate_volume, options.labels)
+                except Exception as exc:
+                    if not self._best_effort_remove_volume(gate_volume):
+                        raise SandboxStartError(
+                            f"gate volume creation failed and volume removal could not be confirmed: {exc}",
+                            unremoved_deployment=SandboxDeployment(
+                                client=_UnreadySandboxClient(),
+                                identifier="",
+                                gate_volume=gate_volume,
+                            ),
+                        ) from exc
+                    raise CgroupIsolationSetupError("gate_volume_create", str(exc)) from exc
+                launch_options = replace(
+                    launch_options,
+                    env={**launch_options.env, QUERY_CGROUP_ISOLATION_ENV: "1"},
+                    extra_args=(
+                        *launch_options.extra_args,
+                        "--cgroupns",
+                        "private",
+                        "--mount",
+                        f"type=volume,src={gate_volume},dst=/gate,volume-nocopy",
+                    ),
+                )
+
+        try:
+            container_id = self._launch_container(launch_options, skip_pull=pulled_for_inspect)
+        except SandboxStartError as exc:
+            if gate_volume is not None:
+                raise SandboxStartError(
+                    str(exc),
+                    unremoved_deployment=replace(exc.unremoved_deployment, gate_volume=gate_volume),
+                ) from exc.__cause__
+            raise
+        except Exception as exc:
+            if gate_volume is not None and not self._best_effort_remove_volume(gate_volume):
+                raise SandboxStartError(
+                    f"sandbox launch failed and gate volume removal could not be confirmed: {exc}",
+                    unremoved_deployment=SandboxDeployment(
+                        client=_UnreadySandboxClient(),
+                        identifier="",
+                        gate_volume=gate_volume,
+                    ),
+                ) from exc
+            if use_query_cgroup:
+                raise CgroupIsolationSetupError("container_launch", str(exc)) from exc
+            raise
+
         base_url: str | None = None
         client: SandboxClient | None = None
         observation: _DockerOOMObservation | None = None
         observer_owned = False
         try:
-            base_url, client = self._ready_client(options, container_id=container_id)
-            if options.env.get(EVALUATION_RESOURCE_POLICY_ENV) == "1":
-                observation = _DockerOOMObservation(self._docker, container_id, self._run_command, self._popen)
+            if use_query_cgroup:
+                assert resolved_image_id is not None
+                assert gate_volume is not None
+                assert query_limits is not None
+                self._provision_query_cgroups(
+                    container_id=container_id,
+                    container_name=options.container_name,
+                    image_id=resolved_image_id,
+                    gate_volume=gate_volume,
+                    labels=options.labels,
+                    limits_mib=query_limits,
+                )
+            try:
+                base_url, client = self._ready_client(options, container_id=container_id)
+            except Exception as exc:
+                if use_query_cgroup:
+                    raise CgroupIsolationSetupError("healthz_connect", str(exc)) from exc
+                raise
+            if evaluation_policy:
+                oom_stop_event = threading.Event()
+                scope_event = (
+                    _ScopedLeafOOMClassifier(
+                        base_url=base_url,
+                        control_token=options.env[CONTROL_TOKEN_ENV],
+                        stop_event=oom_stop_event,
+                    )
+                    if use_query_cgroup
+                    else None
+                )
+                observation = _DockerOOMObservation(
+                    self._docker,
+                    container_id,
+                    self._run_command,
+                    self._popen,
+                    scope_event=scope_event,
+                    stop_event=oom_stop_event,
+                )
                 client.configure_resources(observation.observe, observation.close, observation.refresh)
                 observer_owned = True
                 observation.check_ready()
-                response = httpx.get(
-                    base_url + "/resources",
-                    headers={CONTROL_TOKEN_HEADER: options.env[CONTROL_TOKEN_ENV]},
-                    timeout=5.0,
-                )
-                response.raise_for_status()
-                status = SandboxResourceStatus.model_validate_json(response.content)
-                if status.counter_status != "ready":
-                    raise RuntimeError("evaluation sandbox resource counters are not ready")
+                try:
+                    response = httpx.get(
+                        base_url + "/resources",
+                        headers={CONTROL_TOKEN_HEADER: options.env[CONTROL_TOKEN_ENV]},
+                        timeout=5.0,
+                    )
+                    response.raise_for_status()
+                    status = SandboxResourceStatus.model_validate_json(response.content)
+                    if status.counter_status != "ready" or status.draining:
+                        raise RuntimeError("evaluation sandbox resource counters are not ready")
+                except Exception as exc:
+                    if use_query_cgroup:
+                        raise CgroupIsolationSetupError("resources_check", str(exc)) from exc
+                    raise
             self._post_launch_steps(options, base_url, container_id)
         except Exception as exc:
             self._write_failure_diagnostics(
-                options=options,
+                options=launch_options,
                 container_id=container_id,
                 error=exc,
             )
@@ -893,12 +1124,15 @@ class DockerSandboxManager(SandboxManager):
                     container_id,
                     stop_timeout_seconds=options.stop_timeout_seconds,
                 )
+                if removed and gate_volume is not None:
+                    removed = self._best_effort_remove_volume(gate_volume)
             if not removed or cleanup_failed:
                 deployment = SandboxDeployment(
                     client=client or _UnreadySandboxClient(),
                     identifier=container_id,
                     base_url=base_url,
                     stop_timeout_seconds=options.stop_timeout_seconds,
+                    gate_volume=gate_volume,
                 )
                 raise SandboxStartError(
                     f"sandbox startup failed and removal could not be confirmed: {exc}",
@@ -913,6 +1147,7 @@ class DockerSandboxManager(SandboxManager):
             identifier=container_id,
             base_url=base_url,
             stop_timeout_seconds=options.stop_timeout_seconds,
+            gate_volume=gate_volume,
         )
 
     @staticmethod
@@ -1078,9 +1313,261 @@ class DockerSandboxManager(SandboxManager):
                     ) from exc
                 raise
 
-    def _launch_container(self, options: SandboxOptions) -> str:
+    def inspect_image_query_cgroup_mode(
+        self,
+        options: SandboxOptions,
+        *,
+        pull_if_required: bool = False,
+    ) -> tuple[str, str | None]:
+        """Inspect the resolved immutable image ID and declared query-cgroup mode."""
+        if pull_if_required:
+            self._pull_image_if_required(options)
+        inspect_args = [self._docker, "image", "inspect", "--format", "{{json .}}", options.image]
+        try:
+            result = self._run_command(inspect_args, capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError:
+            if options.pull_policy != "missing":
+                raise
+            self._pull_image(options)
+            result = self._run_command(inspect_args, capture_output=True, text=True, check=True)
+        raw = json.loads((result.stdout or "").strip())
+        if isinstance(raw, list) and len(raw) == 1:
+            raw = raw[0]
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"docker image inspect returned invalid metadata for {options.image}")
+        image_id = raw.get("Id")
+        if not isinstance(image_id, str) or not image_id:
+            raise RuntimeError(f"docker image inspect did not return an immutable image ID for {options.image}")
+        config = raw.get("Config")
+        labels = config.get("Labels") if isinstance(config, dict) else None
+        raw_mode = labels.get(QUERY_CGROUP_ISOLATION_LABEL) if isinstance(labels, dict) else None
+        if raw_mode is None or raw_mode == "":
+            return image_id, None
+        if raw_mode == QUERY_CGROUP_ISOLATION_V1:
+            return image_id, QUERY_CGROUP_ISOLATION_V1
+        raise RuntimeError(f"unsupported sandbox query cgroup isolation mode: {raw_mode!r}")
+
+    def _create_gate_volume(self, volume_name: str, labels: Mapping[str, str]) -> None:
+        args = [self._docker, "volume", "create", "--label", f"{_GATE_VOLUME_LABEL}=true"]
+        for key, value in sorted(labels.items()):
+            args.extend(["--label", f"{key}={value}"])
+        args.append(volume_name)
+        self._run_command(args, capture_output=True, text=True, check=True)
+
+    def _best_effort_remove_volume(self, volume_name: str) -> bool:
+        try:
+            self._run_command(
+                [self._docker, "volume", "rm", volume_name],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "docker volume rm failed; checking absence",
+                extra={"volume": volume_name, "error": str(exc)},
+            )
+        try:
+            result = self._run_command(
+                [self._docker, "volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{volume_name}$"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except Exception:
+            logger.warning(
+                "could not confirm sandbox gate volume absence after failed removal",
+                extra={"volume": volume_name},
+                exc_info=True,
+            )
+            return False
+        return volume_name not in (result.stdout or "").splitlines()
+
+    def cleanup_stale_gate_volumes(self, *, labels: Mapping[str, str]) -> bool:
+        """Remove orphaned sandbox cgroup rendezvous volumes matching owner labels."""
+        try:
+            volume_names = self._stale_gate_volume_names(labels=labels)
+            if not volume_names:
+                return True
+            self._run_command(
+                [self._docker, "volume", "rm", *volume_names],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            remaining = self._stale_gate_volume_names(labels=labels)
+            if remaining:
+                logger.warning(
+                    "stale sandbox gate volumes remain after cleanup",
+                    extra={"volume_count": len(remaining)},
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("failed to remove stale sandbox gate volumes", exc_info=exc)
+            return False
+
+    def _stale_gate_volume_names(self, *, labels: Mapping[str, str]) -> list[str]:
+        filters = [(_GATE_VOLUME_LABEL, "true"), *sorted(labels.items())]
+        matched: set[str] | None = None
+        for key, value in filters:
+            result = self._run_command(
+                [self._docker, "volume", "ls", "-q", "--filter", f"label={key}={value}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            names = {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
+            matched = names if matched is None else matched & names
+        return sorted(matched or set())
+
+    def _wait_for_running_container_id(self, container_id: str) -> str:
+        for _ in range(_CGROUP_START_POLL_ATTEMPTS):
+            try:
+                result = self._run_command(
+                    [self._docker, "inspect", "--format", "{{json .}}", container_id],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=5.0,
+                )
+                info = json.loads((result.stdout or "").strip())
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+                time.sleep(_CGROUP_START_POLL_SLEEP_SECONDS)
+                continue
+            if not isinstance(info, dict):
+                raise RuntimeError("docker inspect did not return container metadata object")
+            state = info.get("State")
+            if isinstance(state, dict):
+                status = state.get("Status")
+                if status in {"dead", "exited", "removing"}:
+                    raise RuntimeError(
+                        "sandbox container exited before cgroup provisioning: "
+                        f"container={container_id} status={status} exit_code={state.get('ExitCode')}"
+                    )
+                if state.get("Running") is True:
+                    full_id = info.get("Id")
+                    if not isinstance(full_id, str) or not _HEX_CONTAINER_ID_PATTERN.fullmatch(full_id):
+                        raise RuntimeError(f"invalid full Docker container ID: {full_id!r}")
+                    return full_id
+            time.sleep(_CGROUP_START_POLL_SLEEP_SECONDS)
+        raise TimeoutError(f"sandbox container never entered running state: {container_id}")
+
+    def _run_helper_container(self, args: list[str], *, helper_name: str, timeout: float) -> str:
+        try:
+            result = self._run_command(args, capture_output=True, text=True, check=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._best_effort_remove(helper_name)
+            raise
+        except subprocess.CalledProcessError as exc:
+            self._best_effort_remove(helper_name)
+            stderr = (exc.stderr or "").strip()
+            raise RuntimeError(f"cgroup helper {helper_name} failed (exit {exc.returncode}): {stderr}") from exc
+        return result.stdout or ""
+
+    def _provision_query_cgroups(
+        self,
+        *,
+        container_id: str,
+        container_name: str,
+        image_id: str,
+        gate_volume: str,
+        labels: Mapping[str, str],
+        limits_mib: tuple[int, ...],
+    ) -> None:
+        try:
+            full_id = self._wait_for_running_container_id(container_id)
+            label_args = [arg for key, value in sorted(labels.items()) for arg in ("--label", f"{key}={value}")]
+            lookup_name = f"{container_name}-cgroup-lookup"
+            lookup_args = [
+                self._docker,
+                "run",
+                "--rm",
+                "--name",
+                lookup_name,
+                *label_args,
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "0",
+                "--pid",
+                f"container:{full_id}",
+                "--cgroupns",
+                "host",
+                "--memory",
+                "64m",
+                "--pids-limit",
+                "8",
+                "--entrypoint",
+                "cat",
+                image_id,
+                "/proc/1/cgroup",
+            ]
+            lookup_output = self._run_helper_container(lookup_args, helper_name=lookup_name, timeout=30.0)
+            groups = [line[3:] for line in lookup_output.splitlines() if line.startswith("0::/")]
+            if len(groups) != 1:
+                raise RuntimeError("unified Docker cgroup v2 path missing for sandbox container")
+            cgroup_rel = PurePosixPath(groups[0])
+            if ".." in cgroup_rel.parts or cgroup_rel.name not in {full_id, f"docker-{full_id}.scope"}:
+                raise RuntimeError(f"resolved cgroup path does not identify live container {full_id}: {cgroup_rel}")
+            host_cgroup_dir = str(PurePosixPath("/sys/fs/cgroup") / cgroup_rel.relative_to("/"))
+        except Exception as exc:
+            raise CgroupIsolationSetupError("cgroup_lookup", str(exc)) from exc
+
+        init_name = f"{container_name}-cgroup-init"
+        init_args = [
+            self._docker,
+            "run",
+            "--rm",
+            "--name",
+            init_name,
+            *label_args,
+            "--network",
+            "none",
+            "--cgroupns",
+            "host",
+            "--pid",
+            f"container:{full_id}",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "0",
+            "--cpus",
+            "0.5",
+            "--pids-limit",
+            "16",
+            "--memory",
+            "96m",
+            "--memory-swap",
+            "96m",
+            "--mount",
+            f"type=bind,src={host_cgroup_dir},dst=/target",
+            "--mount",
+            f"type=volume,src={gate_volume},dst=/gate,volume-nocopy",
+            "--entrypoint",
+            "python",
+            image_id,
+            "-m",
+            _CGROUP_PROVISION_MODULE,
+            *(str(limit) for limit in limits_mib),
+        ]
+        try:
+            self._run_helper_container(init_args, helper_name=init_name, timeout=60.0)
+        except Exception as exc:
+            raise CgroupIsolationSetupError("cgroup_init", str(exc)) from exc
+
+    def _launch_container(self, options: SandboxOptions, *, skip_pull: bool = False) -> str:
         args = self._build_run_args(options)
-        return self._run_container(args, options)
+        return self._run_container(args, options, skip_pull=skip_pull)
 
     def _ready_client(self, options: SandboxOptions, *, container_id: str) -> tuple[str, SandboxClient]:
         base_url, client = self._build_client(options, container_id=container_id)
@@ -1097,8 +1584,9 @@ class DockerSandboxManager(SandboxManager):
         if options.startup_delay_seconds > 0:
             time.sleep(options.startup_delay_seconds)
 
-    def _run_container(self, args: list[str], options: SandboxOptions) -> str:
-        self._pull_image_if_required(options)
+    def _run_container(self, args: list[str], options: SandboxOptions, *, skip_pull: bool = False) -> str:
+        if not skip_pull:
+            self._pull_image_if_required(options)
         logger.info(
             "launching sandbox container",
             extra={
@@ -1195,7 +1683,9 @@ class DockerSandboxManager(SandboxManager):
     def _pull_image_if_required(self, options: SandboxOptions) -> None:
         if options.pull_policy != "always":
             return
+        self._pull_image(options)
 
+    def _pull_image(self, options: SandboxOptions) -> None:
         args = [self._docker, "pull", options.image]
         last_error: subprocess.CalledProcessError | subprocess.TimeoutExpired | None = None
         for attempt_number in range(1, _IMAGE_PULL_ATTEMPTS + 1):
@@ -1555,6 +2045,8 @@ class DockerSandboxManager(SandboxManager):
     def stop(self, deployment: SandboxDeployment) -> bool:
         identifier = deployment.identifier
         if not identifier:
+            if deployment.gate_volume is not None:
+                return self._best_effort_remove_volume(deployment.gate_volume)
             return True
         args = [self._docker, "stop"]
         if deployment.stop_timeout_seconds is not None:
@@ -1577,7 +2069,10 @@ class DockerSandboxManager(SandboxManager):
                     exc.timeout,
                     extra={"container": identifier, "timeout": exc.timeout},
                 )
-            return self._best_effort_remove(identifier)
+            removed = self._best_effort_remove(identifier)
+            if removed and deployment.gate_volume is not None:
+                removed = self._best_effort_remove_volume(deployment.gate_volume)
+            return removed
         finally:
             deployment.client.close()
             self._stop_log_stream(identifier)
@@ -1867,6 +2362,9 @@ def _diagnostic_options_snapshot(options: SandboxOptions) -> dict[str, object]:
         "seccomp_profile": options.seccomp_profile,
         "ulimits": list(options.ulimits),
         "labels": dict(sorted(options.labels.items())),
+        "query_memory_limits_mib": (
+            list(options.query_memory_limits_mib) if options.query_memory_limits_mib is not None else None
+        ),
     }
 
 
@@ -1981,6 +2479,7 @@ def resolve_sandbox_host_container_url(*, docker_binary: str, sandbox_network: s
 
 
 __all__ = [
+    "CgroupIsolationSetupError",
     "DockerSandboxManager",
     "SandboxOptions",
     "HttpSandboxClient",
