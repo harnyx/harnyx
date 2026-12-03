@@ -988,7 +988,7 @@ requires-dist = [
 
 [[package]]
 name = "harnyx-validator"
-version = "20261203.post5"
+version = "20261203.post6"
 source = { editable = "validator" }
 dependencies = [
     { name = "bittensor" },
