@@ -27,13 +27,6 @@ def _should_emit_json_payload() -> bool:
     return bool(os.getenv("K_SERVICE") or os.getenv("KUBERNETES_SERVICE_HOST"))
 
 
-def _compact_json(value: Any, *, limit: int = 512) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    if len(encoded) <= limit:
-        return encoded
-    return encoded[:limit] + "... (truncated)"
-
-
 def _structured_payload(record: logging.LogRecord) -> dict[str, Any]:
     record_dict = record.__dict__
     record_data = record_dict.get("data")
@@ -43,7 +36,6 @@ def _structured_payload(record: logging.LogRecord) -> dict[str, Any]:
     sanitized_data: Any | None = None
     if record_data:
         sanitized_data = _sanitize_for_json(record_data)
-        message = f"{message} | data={_compact_json(sanitized_data)}"
 
     payload: dict[str, Any] = {
         "message": message,
