@@ -1,0 +1,7 @@
+# Linux/amd64, CPython 3.11.
+# Pinned from #32/#34 supply-chain verification:
+# - pypdfium2 5.15.2 (PDFium 159.0.8149.0, libpdfium.so SHA-256: c76dc0f7839644bfa7c3e3107a6068df714e339c861bb7d4519907b821d427f9)
+# - Pillow 13.0.0
+# Install with: python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r release-wheels.txt
+pypdfium2==5.15.2 --hash=sha256:dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37
+Pillow==13.0.0 --hash=sha256:a625df9a2a5597fa5e5266e01aefc82604bb85d291e3547981e863560d75da6c

@@ -73,7 +73,7 @@ arbitrary artifacts can still exhaust the container.
 From the repo root:
 
 ```bash
-docker build -f sandbox/Dockerfile -t harnyx/harnyx-subnet-sandbox:local .
+docker build --platform linux/amd64 -f sandbox/Dockerfile -t harnyx/harnyx-subnet-sandbox:local .
 ```
 
 This builds the `harnyx/harnyx-subnet-sandbox:local` Docker image using `sandbox/Dockerfile`.
