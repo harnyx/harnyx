@@ -16,7 +16,7 @@ from harnyx_commons.domain.miner_task import AnswerCitation, MinerTask, Referenc
 from harnyx_commons.domain.shared_config import COMMONS_STRICT_CONFIG
 from harnyx_commons.domain.tool_usage import ToolUsageSummary
 from harnyx_commons.domain.tool_usage_accounting import known_zero_actual_cost_tool_usage
-from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment
+from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment, format_author_reference_note
 from harnyx_commons.miner_task_generation.input_buffers import CandidateInputBuffers
 from harnyx_commons.provider_evidence import ProviderEvidence
 
@@ -112,6 +112,14 @@ class QuestionDraft(BaseModel):
         if any(not value.strip() for value in values):
             raise ValueError("answer components must be nonblank")
         return [value.strip() for value in values]
+
+    @model_validator(mode="after")
+    def _validate_author_rubric_header_size(self) -> QuestionDraft:
+        format_author_reference_note(
+            answer_components=self.answer_components,
+            scope=self.scope,
+        )
+        return self
 
 
 class StructuredQuestionDraft(QuestionDraft):

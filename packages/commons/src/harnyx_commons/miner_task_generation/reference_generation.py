@@ -12,6 +12,7 @@ from harnyx_commons.application.miner_response_hydration import (
 )
 from harnyx_commons.domain.miner_task import ReferenceAnswer, Response
 from harnyx_commons.json_types import JsonValue
+from harnyx_commons.miner_task_fast_scoring import format_author_reference_note
 from harnyx_miner_sdk.structured_output import compact_json, validate_output_size
 
 from .contracts import (
@@ -57,9 +58,11 @@ def _render_author_reference(
         > MAX_TOTAL_CITATION_EVIDENCE_CHARS
     ):
         raise ValueError("Reference evidence exceeds the existing materialized citation limit")
-    note = "Required final-answer components: " + "; ".join(draft.answer_components) + " Scope: " + draft.scope
-    if reference.note:
-        note += "\n" + reference.note
+    note = format_author_reference_note(
+        answer_components=draft.answer_components,
+        scope=draft.scope,
+        supplementary_note=reference.note,
+    )
     if isinstance(draft, StructuredQuestionDraft):
         if reference.answer_text is not None or not reference.note or not reference.note.strip():
             raise ValueError("Structured reference requires answer_text=null and its complete research report in note")

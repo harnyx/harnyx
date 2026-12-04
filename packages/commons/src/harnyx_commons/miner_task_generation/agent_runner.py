@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Iterator
@@ -50,7 +49,12 @@ from harnyx_commons.llm.schema import (
     LlmResponse,
     LlmUsage,
 )
-from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment, build_fast_judge_messages
+from harnyx_commons.miner_task_fast_scoring import (
+    FastJudgeAssessment,
+    build_fast_judge_messages,
+    format_author_reference_note,
+    validate_fast_judge_assessment,
+)
 from harnyx_commons.provider_evidence import ProviderEvidence
 
 from .contracts import (
@@ -76,7 +80,7 @@ _ATTEMPT_EVENTS: ContextVar[list[dict[str, Any]] | None] = ContextVar("generatio
 class _OutputParseError(Exception):
     """Only the owning output parser may request model feedback."""
 
-    def __init__(self, error: ValidationError, response: LlmResponse) -> None:
+    def __init__(self, error: ValueError, response: LlmResponse) -> None:
         super().__init__(str(error))
         self.error, self.response = error, response
 
@@ -450,7 +454,10 @@ class GenerationAgentRunner:
             query=Query(text=draft.question),
             reference_answer=ReferenceAnswer(
                 text=draft.answer,
-                note="Essential components: " + json.dumps(draft.answer_components, ensure_ascii=False),
+                note=format_author_reference_note(
+                    answer_components=draft.answer_components,
+                    scope=draft.scope,
+                ),
             ),
             miner_response=response,
         )
@@ -492,8 +499,12 @@ class GenerationAgentRunner:
             if response.raw_text is None:
                 raise ValueError("Judge returned no text")
             try:
-                return FastJudgeAssessment.model_validate_json(response.raw_text)
-            except ValidationError as exc:
+                assessment = FastJudgeAssessment.model_validate_json(response.raw_text)
+                return validate_fast_judge_assessment(
+                    assessment,
+                    expected_component_ids=messages.expected_component_ids,
+                )
+            except (ValidationError, ValueError) as exc:
                 raise _OutputParseError(exc, response) from exc
 
         def recover(failure: _OutputParseError) -> bool:

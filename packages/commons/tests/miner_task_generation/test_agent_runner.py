@@ -37,7 +37,7 @@ async def test_report_grader_receives_frozen_key_and_full_report_with_separate_u
 ):
     """Report grading must never substitute the report itself for the tested ground truth."""
     requests = []
-    assessment = {"expected_components": [{"component_id": "item", "is_correct": True}], "excessive_components": []}
+    assessment = {"expected_components": [{"component_id": "c1", "status": "correct"}], "excessive_components": []}
 
     class Judge:
         async def invoke(self, request):
@@ -66,6 +66,9 @@ async def test_report_grader_receives_frozen_key_and_full_report_with_separate_u
     request = requests[0]
     payload = json.loads(request.messages[1].content[0].text.removeprefix("Payload:\n"))
     assert payload["reference_answer"] == "item"
+    assert payload["author_rubric_components"] == [{"component_id": "c1", "requirement": "item"}]
+    assert payload["author_scope"] == "named edition"
+    assert payload["reference_note"] is None
     assert payload["miner_answer"] == rendered.text and payload["miner_note"] == rendered.note
     assert request.model == JUDGE_MODEL and request.provider == "openrouter" and request.max_output_tokens is None
     assert session.attempted_calls == 1
@@ -355,7 +358,7 @@ class AssessmentSequence:
 
 
 VALID_ASSESSMENT = json.dumps(
-    {"expected_components": [{"component_id": "item", "is_correct": True}], "excessive_components": []}
+    {"expected_components": [{"component_id": "c1", "status": "correct"}], "excessive_components": []}
 )
 
 
@@ -370,7 +373,18 @@ async def assess_sequence(judge, session, *, seconds=5):
 
 async def test_assessment_repairs_five_strict_parse_failures_and_preserves_context_usage_and_limit(caplog):
     """Feedback must correct only the judge, preserving original input and every billed response."""
-    failures = ["not JSON", "{}", f"```json\n{VALID_ASSESSMENT}\n```", "[]", '{"expected_components": 1}']
+    failures = [
+        "not JSON",
+        "{}",
+        f"```json\n{VALID_ASSESSMENT}\n```",
+        json.dumps(
+            {
+                "expected_components": [{"component_id": "wrong_slot", "status": "correct"}],
+                "excessive_components": [],
+            }
+        ),
+        '{"expected_components": 1}',
+    ]
     judge = AssessmentSequence([*failures, VALID_ASSESSMENT])
     session = capture().session
     caplog.set_level(logging.WARNING, logger="harnyx_commons.llm.calls")
@@ -468,7 +482,7 @@ async def test_pipeline_recovers_both_assessments_and_reference_without_replayin
     from harnyx_commons.miner_task_generation.contracts import AgentResult
 
     miss = json.dumps(
-        {"expected_components": [{"component_id": "item", "is_correct": False}], "excessive_components": []}
+        {"expected_components": [{"component_id": "c1", "status": "incorrect_attempted"}], "excessive_components": []}
     )
     judge = AssessmentSequence(["{}", miss, "{}", miss, *["{}"] * 5, VALID_ASSESSMENT])
     solve = AsyncMock(return_value=AgentResult(answer="solver result"))

@@ -78,7 +78,11 @@ class FakeRunner:
         return FastJudgeAssessment.model_validate(
             {
                 "expected_components": [
-                    {"component_id": f"fact-{i}", "is_correct": i < self.correct} for i in range(self.expected)
+                    {
+                        "component_id": f"fact-{i}",
+                        "status": "correct" if i < self.correct else "incorrect_attempted",
+                    }
+                    for i in range(self.expected)
                 ],
                 "excessive_components": [],
             }
@@ -92,7 +96,7 @@ class FakeRunner:
         if self.reference_assessments:
             return self.reference_assessments.pop(0)
         return FastJudgeAssessment.model_validate(
-            {"expected_components": [{"component_id": "item", "is_correct": True}], "excessive_components": []}
+            {"expected_components": [{"component_id": "item", "status": "correct"}], "excessive_components": []}
         )
 
 
@@ -153,11 +157,12 @@ async def reference(draft, packet):
     return TerminalReference(reference_answer=ReferenceAnswer(text=draft.answer))
 
 
-async def run(author=None, runner=None, *, render=reference, **kwargs):
+async def run(author=None, runner=None, *, render=reference, solver_miss_f1=None, **kwargs):
     author, runner = author or FakeAuthor(), runner or FakeRunner()
     mode = "structured" if author.structured else "plain_text"
     session = CandidateSession(task_id="candidate", effective_date=datetime.now(UTC).date())
     result = CandidateResult(mode=mode, status="operational_failure")
-    return await CandidatePipeline(author=author, runner=runner, render_reference=render).run(
+    pipeline_kwargs = {} if solver_miss_f1 is None else {"solver_miss_f1": solver_miss_f1}
+    return await CandidatePipeline(author=author, runner=runner, render_reference=render, **pipeline_kwargs).run(
         mode=mode, fast=True, session=session, result=result, deadline=monotonic() + 3, **kwargs
     )

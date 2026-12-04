@@ -15,17 +15,22 @@ from public.packages.commons.tests.miner_task_generation.candidate_fixtures impo
 )
 
 from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment
-from harnyx_commons.miner_task_generation.candidate_pipeline import settle_pair
+from harnyx_commons.miner_task_generation.candidate_pipeline import (
+    SOLVER_MISS_F1,
+    CandidatePipeline,
+    settle_pair,
+)
+from harnyx_commons.miner_task_generation.prompts import author_prompt
 
 pytestmark = pytest.mark.anyio("asyncio")
 
 
 @pytest.mark.parametrize("structured", [False, True])
-async def test_half_f1_boundary_and_public_solver_blindness(structured):
+async def test_one_third_f1_boundary_and_public_solver_blindness(structured):
     author, runner = FakeAuthor(structured=structured), FakeRunner()
     result = await run(author, runner)
     assert result.finalized is not None and len(result.cycles) == 1
-    assert set(result.cycles[0].f1_scores.values()) == {0.5}
+    assert set(result.cycles[0].f1_scores.values()) == {0.333333}
     assert (
         author.feedback[0].record.solver_results["solver"].provider_responses[0]["response"]["text"] == "full evidence"
     )
@@ -90,7 +95,12 @@ async def test_fifth_round_retains_final_draft_with_timeout_from_its_scores(stru
         async def assess(self, draft, result, session, deadline):
             correct = session.cycle < 5 or result.answer in successful_roles
             return FastJudgeAssessment.model_validate(
-                {"expected_components": [{"component_id": "item", "is_correct": correct}], "excessive_components": []}
+                {
+                    "expected_components": [
+                        {"component_id": "item", "status": "correct" if correct else "incorrect_attempted"}
+                    ],
+                    "excessive_components": [],
+                }
             )
 
     author, runner = FakeAuthor(structured=structured, rounds=5), RoundRunner()
@@ -210,7 +220,9 @@ async def test_report_that_omits_or_contradicts_tested_answer_cannot_publish(con
     runner.reference_assessments.append(
         FastJudgeAssessment.model_validate(
             {
-                "expected_components": [{"component_id": "item", "is_correct": contradiction}],
+                "expected_components": [
+                    {"component_id": "item", "status": "correct" if contradiction else "omitted"}
+                ],
                 "excessive_components": [{"component_id": "different answer"}] if contradiction else [],
             }
         )
@@ -219,7 +231,7 @@ async def test_report_that_omits_or_contradicts_tested_answer_cannot_publish(con
     assert result.finalized is None and result.reference is None
     assert result.error_type == "ReferenceValidationError"
     assert len(result.reference_consistency_assessments) == 1
-    assert len(result.cycles) == 1 and set(result.cycles[0].f1_scores.values()) == {0.5}
+    assert len(result.cycles) == 1 and set(result.cycles[0].f1_scores.values()) == {0.333333}
 
 
 async def test_report_assessment_provider_failure_cannot_be_treated_as_consistent():
@@ -230,3 +242,61 @@ async def test_report_assessment_provider_failure_cannot_be_treated_as_consisten
     result = await run(runner=Runner())
     assert result.status == "operational_failure" and result.error_type == "RuntimeError"
     assert result.finalized is None and not result.reference_consistency_assessments
+
+
+def test_solver_miss_f1_boundary_and_author_prompt_sync():
+    assert 0.333333 <= SOLVER_MISS_F1 < 0.333334
+    assert SOLVER_MISS_F1 < 0.5
+    for mode in ("plain_text", "structured"):
+        prompt = author_prompt(mode)
+        assert "<= 1/3, ~0.333333" in prompt
+        assert "> 1/3, ~0.333333" in prompt
+        assert "<=0.5" not in prompt
+        assert ">0.5" not in prompt
+        assert "<=0.33" not in prompt
+        assert ">0.33" not in prompt
+
+
+async def test_pipeline_solver_miss_f1_override_controls_paired_miss_threshold():
+    default_result = await run(runner=FakeRunner(correct=1, expected=2))
+    assert default_result.finalized is None and default_result.error_type == "not_paired_miss"
+    assert set(default_result.cycles[0].f1_scores.values()) == {0.5}
+
+    relaxed_result = await run(runner=FakeRunner(correct=1, expected=2), solver_miss_f1=0.5)
+    assert relaxed_result.finalized is not None
+    assert set(relaxed_result.cycles[0].f1_scores.values()) == {0.5}
+
+    strict_result = await run(runner=FakeRunner(correct=1, expected=3), solver_miss_f1=0.25)
+    assert strict_result.finalized is None and strict_result.error_type == "not_paired_miss"
+
+
+@pytest.mark.parametrize("bad_threshold", [-0.01, 1.01, float("nan"), float("inf")])
+def test_pipeline_rejects_out_of_range_solver_miss_f1(bad_threshold):
+    with pytest.raises(ValueError, match="solver_miss_f1"):
+        CandidatePipeline(
+            author=FakeAuthor(),
+            runner=FakeRunner(),
+            render_reference=reference,
+            solver_miss_f1=bad_threshold,
+        )
+
+
+async def test_oversize_non_ascii_draft_header_rejected_before_any_solver_call():
+    """13,400 Korean chars expand to >80,000 ASCII JSON chars and must reject before paid solvers run."""
+    from pydantic import ValidationError
+
+    oversize_korean = "가" * 13_400
+    base = draft()
+    with pytest.raises(ValidationError, match="exceeds maximum length"):
+        base.__class__(**(base.model_dump() | {"answer_components": [oversize_korean]}))
+
+    class MutatingAuthor(FakeAuthor):
+        async def run(self, *, session, mode, deadline, challenge, finish, checkpoint):
+            bad_draft = draft()
+            bad_draft.answer_components = [oversize_korean]
+            return await challenge(bad_draft, 1)
+
+    runner = FakeRunner()
+    result = await run(MutatingAuthor(), runner)
+    assert result.finalized is None and result.error_type == "ValueError"
+    assert runner.calls == [] and result.cycles == []

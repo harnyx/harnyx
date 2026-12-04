@@ -24,8 +24,8 @@ async def test_benchmark_f1_preserves_shared_judgment_contract_and_partial_credi
                 usage=LlmUsage(),
                 postprocessed={
                     "expected_components": [
-                        {"component_id": "A", "is_correct": True},
-                        {"component_id": "B", "is_correct": False},
+                        {"component_id": "A", "status": "correct"},
+                        {"component_id": "B", "status": "omitted"},
                     ],
                     "excessive_components": [],
                 },

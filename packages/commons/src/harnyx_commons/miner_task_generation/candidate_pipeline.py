@@ -6,13 +6,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from time import monotonic
 from typing import Protocol, TypeVar
 from uuid import uuid4
 
 from harnyx_commons.domain.miner_task import MinerTask, Query
-from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment, calculate_fast_f1
+from harnyx_commons.miner_task_fast_scoring import (
+    FastJudgeAssessment,
+    calculate_fast_f1,
+    format_author_reference_note,
+)
 from harnyx_commons.task_ownership import wait_for_owned_task
 
 from .contracts import (
@@ -40,7 +45,7 @@ from .output_schema import format_assessment, strict_json
 
 logger = logging.getLogger("harnyx_commons.miner_task_generation")
 MAX_CYCLES = 5
-SOLVER_MISS_F1 = 0.5
+SOLVER_MISS_F1: float = 1 / 3
 SOLVER_ROLES = ("solver", "grounded_solver")
 TResult = TypeVar("TResult")
 
@@ -102,8 +107,12 @@ class CandidatePipeline:
         runner: GenerationRunnerPort,
         author: ConstructionAuthorPort,
         render_reference: Callable[[QuestionDraft, AuthorReference], Awaitable[TerminalReference]],
+        solver_miss_f1: float = SOLVER_MISS_F1,
     ) -> None:
+        if not math.isfinite(solver_miss_f1) or not 0.0 <= solver_miss_f1 <= 1.0:
+            raise ValueError("solver_miss_f1 must be a finite value between 0.0 and 1.0")
         self._runner, self._author, self._render_reference = runner, author, render_reference
+        self._solver_miss_f1 = solver_miss_f1
 
     async def run(
         self,
@@ -132,6 +141,10 @@ class CandidatePipeline:
         def validate_mode(draft: QuestionDraft) -> None:
             if isinstance(draft, StructuredQuestionDraft) != (mode == "structured"):
                 raise ValueError("Author draft does not match its assigned response mode")
+            format_author_reference_note(
+                answer_components=draft.answer_components,
+                scope=draft.scope,
+            )
 
         async def solve_round(draft: QuestionDraft, cycle: int, fingerprint: str) -> ChallengeFeedback:
             session.cycle = cycle
@@ -164,7 +177,7 @@ class CandidatePipeline:
                 )
             finally:
                 record.f1_scores = {role: calculate_fast_f1(grade) for role, grade in record.assessments.items()}
-            paired_miss = all(record.f1_scores[role] <= SOLVER_MISS_F1 for role in SOLVER_ROLES)
+            paired_miss = all(record.f1_scores[role] <= self._solver_miss_f1 for role in SOLVER_ROLES)
             state = result.generation_metadata
             if state is not None:
                 await record_checkpoint(
@@ -286,7 +299,7 @@ class CandidatePipeline:
                     else:
                         schema = strict_json(last_tested_draft.output_schema_json) if mode == "structured" else None
                         solved_count = sum(
-                            result.cycles[-1].f1_scores[role] > SOLVER_MISS_F1 for role in SOLVER_ROLES
+                            result.cycles[-1].f1_scores[role] > self._solver_miss_f1 for role in SOLVER_ROLES
                         )
                         result.finalized = FinalizedTask(
                             inputs=session.input_buffers.files if session.input_buffers is not None else (),

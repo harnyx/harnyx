@@ -21,6 +21,8 @@ from harnyx_commons.miner_task_fast_scoring import (
     FastJudgeAssessment,
     build_fast_judge_messages,
     build_fast_score_evidence,
+    fast_judge_postprocessor,
+    validate_fast_judge_assessment,
 )
 
 _CORRECTNESS_SYSTEM_PROMPT = (
@@ -172,7 +174,7 @@ class BenchmarkCorrectnessScoringService:
                 ),
                 output_mode="structured",
                 output_schema=FastJudgeAssessment,
-                postprocessor=pydantic_postprocessor(FastJudgeAssessment),
+                postprocessor=fast_judge_postprocessor(expected_component_ids=messages.expected_component_ids),
                 max_output_tokens=None,
                 temperature=self._config.temperature,
                 reasoning_effort=self._config.reasoning_effort,
@@ -182,7 +184,14 @@ class BenchmarkCorrectnessScoringService:
         )
         if response.postprocessed is None:
             raise RuntimeError("benchmark F1 judge did not return structured output")
-        return build_fast_score_evidence(FastJudgeAssessment.model_validate(response.postprocessed))
+        assessment = validate_fast_judge_assessment(
+            FastJudgeAssessment.model_validate(response.postprocessed),
+            expected_component_ids=messages.expected_component_ids,
+        )
+        return build_fast_score_evidence(
+            assessment,
+            expected_component_ids=messages.expected_component_ids,
+        )
 
     async def score(
         self,

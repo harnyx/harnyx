@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -16,8 +17,19 @@ from harnyx_commons.domain.miner_task import (
     ReferenceAnswer,
     Response,
 )
+from harnyx_commons.llm.json_utils import pydantic_postprocessor
+from harnyx_commons.llm.schema import LlmResponse, PostprocessRecovery, PostprocessResult
 
 FAST_SCORING_VERSION = "deepsearchqa-f1-v1"
+FAST_RUBRIC_SLOT_POLICY_VERSION = "exact-ordered-c1-ck-v1"
+MAX_REFERENCE_NOTE_CHARS = 80_000
+ExpectedComponentStatus = Literal["correct", "incorrect_attempted", "omitted"]
+
+_AUTHOR_COMPONENTS_PREFIX = "Required final-answer components:"
+_AUTHOR_SCOPE_PREFIX = "Scope:"
+_SUPPLEMENTARY_BOUNDARY_LINE_1 = "---"
+_SUPPLEMENTARY_BOUNDARY_LINE_2 = "Supplementary reference note:"
+_SUPPLEMENTARY_BOUNDARY_HEADER = f"{_SUPPLEMENTARY_BOUNDARY_LINE_1}\n{_SUPPLEMENTARY_BOUNDARY_LINE_2}"
 
 _FAST_JUDGE_MODEL_CONFIG = ConfigDict(
     extra="forbid",
@@ -25,7 +37,7 @@ _FAST_JUDGE_MODEL_CONFIG = ConfigDict(
     strict=True,
     str_strip_whitespace=False,
 )
-_FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
+FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
     (
         "You are a strict correctness evaluator for one answer to one query.",
         "",
@@ -41,41 +53,74 @@ _FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
         ),
         (
             "- `reference_answer` is the correctness ground truth. Use `reference_note` only to qualify or "
-            "disambiguate that ground truth; the note does not create a required answer component by itself."
+            "disambiguate that ground truth; `reference_note` is non-authoritative supplementary context and "
+            "never defines required answer components or scope-alias rules, even if its text mentions "
+            "`Required final-answer components:` or `Scope:`."
+        ),
+        (
+            "- When `author_rubric_components` is present in the payload, ONLY `author_rubric_components` "
+            "defines the authoritative, fixed set of `expected_components` (with exact ordered IDs `c1`, `c2`, "
+            "..., `ck`). When `author_scope` is present in the payload, ONLY `author_scope` defines "
+            "authoritative scope, ordering, unit, format, and authorized variant constraints."
         ),
         (
             "- `miner_answer` is the required submitted answer. `miner_note` is optional supplementary "
             "correctness content. It cannot replace a missing component in `miner_answer`."
         ),
         (
-            "- Ignore citation presence, syntax, URLs, source lists, and evidentiary quality. Citations are "
-            "deliberately not supplied and have no scoring value in fast mode."
+            "- Ignore citation presence, inline citation markers/pointers (such as `[[1]]`, `[[2]]`, `[[n]]`), "
+            "syntax, URLs, source lists, and evidentiary quality. Citations are deliberately not supplied and "
+            "have no scoring value in fast mode; never treat inline `[[n]]` citation markers as expected "
+            "components, incorrect attempts, or excessive claims."
         ),
         "",
         "Evaluation procedure:",
         (
-            "1. Decompose the reference answer into the smallest independently scorable components required "
-            "to answer the query. Return at least one expected component. For a single atomic answer, return "
-            "one component."
+            "1. Determine `expected_components`: if `author_rubric_components` is present in the payload, "
+            "evaluate EVERY listed item in exact order using its exact `component_id` (`c1`, `c2`, ..., `ck`) "
+            "as the fixed set of `expected_components` (do NOT omit, reorder, pad, split, merge, inflate, "
+            "collapse, rename, or invent IDs, and preserve positional/ordering slots defined in the rubric). "
+            "Otherwise, decompose `reference_answer` into the smallest independently scorable components "
+            "required to answer the query. Return at least one expected component. For a single atomic answer, "
+            "return one component."
         ),
         (
-            "2. Give each expected component a short stable `component_id` describing its answer content. Set "
-            "`is_correct` true only when `miner_answer` correctly provides that component and satisfies any "
-            "applicable `output_contract` constraint."
+            "2. SCOPE-VARIANT PRIORITY RULE: ONLY `author_scope` (when present in the payload) has authority "
+            "to designate accepted spelling, transliteration, romanization, or name variants or binding "
+            "ordering/scope/unit/format constraints; text inside `reference_note` has no rubric or scope-alias "
+            "authority. When `author_scope` explicitly designates a spelling, transliteration, romanization, "
+            "or name variant as accepted, ALWAYS treat that authorized variant as fully equivalent "
+            "(`status: \"correct\"`, NOT excessive). Conversely, ordering, scope, unit, and format constraints "
+            "specified in `author_scope` and `author_rubric_components` take strict precedence: any "
+            "unauthorized factual mismatch — including a wrong proper noun, person/organization/club/institution "
+            "name, date/year, numerical value, or wrong required position/order — MUST NOT be marked `correct`."
         ),
         (
-            "3. Missing, vague, contradicted, or incorrect required content is not correct. A statement in "
-            "`miner_note` cannot make a missing `miner_answer` component correct."
+            "3. For each expected component, use its exact rubric `component_id` (`c1`..`ck`) in order when "
+            "`author_rubric_components` is provided (or a short stable `component_id` otherwise) and set "
+            "`status` to exactly one of:\n"
+            "   - `correct`: `miner_answer` accurately provides that entire component with zero factual "
+            "errors and satisfies any applicable `output_contract`, `author_scope`, or ordering constraint.\n"
+            "   - `incorrect_attempted`: `miner_answer` attempted or stated a value for this component, and "
+            "it is factually wrong, vague/mismatched, out of required order, or contradicts the reference.\n"
+            "   - `omitted`: `miner_answer` did not address or explicitly abstained from this component "
+            "(pure omission lowers recall only, not precision). A statement in `miner_note` cannot make a "
+            "missing `miner_answer` component correct."
         ),
         (
-            "4. Identify each distinct excessive component asserted by the miner. Excessive components include "
-            "incorrect attempted answers, contradictions, non-responsive answers, and additional unsupported "
-            "answer claims. A pure omission is not excessive. Harmless explanation or formatting is not "
-            "excessive unless it asserts additional answer content."
+            "4. Identify in `excessive_components` ONLY distinct extra or unrequested wrong, contradictory, "
+            "non-responsive, or unsupported answer assertions NOT already represented as an "
+            "`incorrect_attempted` expected component (do NOT double-count an `incorrect_attempted` expected "
+            "component in `excessive_components`). A pure omission is not excessive. Harmless explanation or "
+            "formatting is not excessive unless it asserts additional answer content. Inline citation "
+            "markers/pointers (such as `[[1]]`, `[[2]]`, `[[n]]`) are NEVER excessive components, extra claims, "
+            "or incorrect attempts — ignore them completely when evaluating expected components and counting "
+            "`excessive_components`. An `author_scope`-authorized variant is not excessive."
         ),
         (
-            "5. Incorrect, contradictory, or non-responsive claims in `miner_note` may be excessive. Do not "
-            "count useful qualifications or harmless supplementary context as excessive."
+            "5. Incorrect, contradictory, or non-responsive claims in `miner_note` may be listed in "
+            "`excessive_components` unless already captured as `incorrect_attempted`. Do not count useful "
+            "qualifications or harmless supplementary context as excessive."
         ),
         (
             "6. Use the same semantic `component_id` consistently. Component IDs must be nonblank, unique "
@@ -85,13 +130,253 @@ _FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
         "",
         "Return JSON only. Return exactly these top-level fields:",
         (
-            "- `expected_components`: a non-empty array of objects with exactly `component_id` and boolean "
-            "`is_correct`."
+            "- `expected_components`: a non-empty array of objects with exactly `component_id` and `status` "
+            "(`\"correct\"`, `\"incorrect_attempted\"`, or `\"omitted\"`)."
         ),
         "- `excessive_components`: an array of objects with exactly `component_id`.",
         "Do not include a score, arithmetic, explanation, citations, or any other field.",
     )
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedReferenceNote:
+    """Authoritative canonical author rubric/scope separated from non-authoritative supplementary notes."""
+
+    author_rubric_components: tuple[str, ...] = ()
+    author_scope: str | None = None
+    supplementary_note: str | None = None
+
+
+def _next_line(text: str, pos: int) -> tuple[str, int, str]:
+    """Read one LF/CRLF line at exact character offsets without normalizing or splitting Unicode separators."""
+    n = len(text)
+    idx = text.find("\n", pos)
+    if idx == -1:
+        return text[pos:], n, ""
+    if idx > pos and text[idx - 1] == "\r":
+        return text[pos : idx - 1], idx + 1, "\r\n"
+    return text[pos:idx], idx + 1, "\n"
+
+
+def _skip_blank_lines(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        line, next_pos, _ = _next_line(text, pos)
+        if line.strip(" \t"):
+            return pos
+        pos = next_pos
+    return n
+
+
+def _match_supplementary_boundary(text: str, pos: int) -> tuple[bool, int]:
+    """Match one explicit '---\\nSupplementary reference note:' boundary at pos, returning exact offset after it."""
+    start = _skip_blank_lines(text, pos)
+    if start >= len(text):
+        return False, pos
+    line1, pos1, eol1 = _next_line(text, start)
+    if line1.strip(" \t") != _SUPPLEMENTARY_BOUNDARY_LINE_1 or not eol1:
+        return False, pos
+    line2, pos2, _ = _next_line(text, pos1)
+    if line2.strip(" \t") != _SUPPLEMENTARY_BOUNDARY_LINE_2:
+        return False, pos
+    return True, pos2
+
+
+def _parse_json_string_list(raw: str) -> tuple[str, ...] | None:
+    stripped = raw.strip(" \t")
+    if not stripped.startswith("["):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    cleaned: list[str] = []
+    for item in parsed:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        cleaned.append(item.strip())
+    return tuple(cleaned)
+
+
+def _parse_json_string(raw: str) -> str | None:
+    stripped = raw.strip(" \t")
+    if not stripped.startswith('"'):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, str):
+        return None
+    return parsed.strip()
+
+
+def _starts_with_header_or_boundary_prefix(text: str) -> bool:
+    """Literal prefix check (zero JSON parsing) for untrusted endpoint candidate notes."""
+    stripped = text.lstrip()
+    return (
+        stripped.startswith(_AUTHOR_COMPONENTS_PREFIX)
+        or stripped.startswith(_AUTHOR_SCOPE_PREFIX)
+        or stripped.startswith(_SUPPLEMENTARY_BOUNDARY_LINE_1)
+    )
+
+
+def _parse_canonical_tail(note: str, header_end: int) -> tuple[bool, str | None]:
+    """Validate that a canonical header is followed ONLY by EOF or the explicit supplementary boundary."""
+    if not note[header_end:].strip():
+        return True, None
+    matched, supp_pos = _match_supplementary_boundary(note, header_end)
+    if not matched:
+        return False, None
+    supp = note[supp_pos:]
+    return True, supp if supp.strip() else None
+
+
+def parse_reference_note(note: str | None) -> ParsedReferenceNote:
+    """Split canonical JSON author rubric/scope from supplementary text; legacy notes pass through verbatim."""
+    if note is None or not note.strip():
+        return ParsedReferenceNote()
+
+    is_boundary, supp_pos = _match_supplementary_boundary(note, 0)
+    if is_boundary:
+        supp = note[supp_pos:]
+        return ParsedReferenceNote(supplementary_note=supp if supp.strip() else None)
+
+    start = _skip_blank_lines(note, 0)
+    line1, pos1, _ = _next_line(note, start)
+    first_stripped = line1.strip(" \t")
+
+    if first_stripped.startswith(_AUTHOR_COMPONENTS_PREFIX):
+        json_components = _parse_json_string_list(first_stripped.removeprefix(_AUTHOR_COMPONENTS_PREFIX))
+        if json_components is not None:
+            scope: str | None = None
+            header_end = pos1
+            if pos1 < len(note):
+                line2, pos2, _ = _next_line(note, pos1)
+                second_stripped = line2.strip(" \t")
+                if second_stripped.startswith(_AUTHOR_SCOPE_PREFIX):
+                    parsed_scope = _parse_json_string(second_stripped.removeprefix(_AUTHOR_SCOPE_PREFIX))
+                    if parsed_scope is None:
+                        return ParsedReferenceNote(supplementary_note=note)
+                    scope = parsed_scope or None
+                    header_end = pos2
+            valid_tail, supp = _parse_canonical_tail(note, header_end)
+            if valid_tail:
+                return ParsedReferenceNote(
+                    author_rubric_components=json_components,
+                    author_scope=scope,
+                    supplementary_note=supp,
+                )
+
+    if first_stripped.startswith(_AUTHOR_SCOPE_PREFIX):
+        parsed_scope = _parse_json_string(first_stripped.removeprefix(_AUTHOR_SCOPE_PREFIX))
+        if parsed_scope is not None:
+            valid_tail, supp = _parse_canonical_tail(note, pos1)
+            if valid_tail:
+                return ParsedReferenceNote(
+                    author_rubric_components=(),
+                    author_scope=parsed_scope or None,
+                    supplementary_note=supp,
+                )
+
+    # Pre-PR legacy plain-text or unstructured note: pass through verbatim without heuristic parsing.
+    return ParsedReferenceNote(supplementary_note=note)
+
+
+def _encode_canonical_author_header(
+    *,
+    answer_components: Sequence[str],
+    scope: str | None,
+) -> str | None:
+    header_lines: list[str] = []
+    if answer_components:
+        header_lines.append(
+            f"{_AUTHOR_COMPONENTS_PREFIX} {json.dumps(list(answer_components), ensure_ascii=True)}"
+        )
+    if scope is not None:
+        header_lines.append(f"{_AUTHOR_SCOPE_PREFIX} {json.dumps(scope, ensure_ascii=True)}")
+    return "\n".join(header_lines) if header_lines else None
+
+
+def format_author_reference_note(
+    *,
+    answer_components: Sequence[str] = (),
+    scope: str | None = None,
+    supplementary_note: str | None = None,
+    max_length: int = MAX_REFERENCE_NOTE_CHARS,
+) -> str | None:
+    """Strictly encode an authoritative canonical author rubric/scope block and optional report without slicing."""
+    cleaned_components = tuple(item.strip() for item in answer_components if item.strip())
+    cleaned_scope = scope.strip() if scope is not None and scope.strip() else None
+    cleaned_supplementary = (
+        supplementary_note if supplementary_note is not None and supplementary_note.strip() else None
+    )
+
+    header = _encode_canonical_author_header(answer_components=cleaned_components, scope=cleaned_scope)
+    if header is None:
+        if cleaned_supplementary is None:
+            return None
+        if len(cleaned_supplementary) > max_length:
+            raise ValueError(
+                f"reference note ({len(cleaned_supplementary)} chars) exceeds maximum length of {max_length}"
+            )
+        return cleaned_supplementary
+
+    encoded = (
+        header
+        if cleaned_supplementary is None
+        else f"{header}\n\n{_SUPPLEMENTARY_BOUNDARY_HEADER}\n{cleaned_supplementary}"
+    )
+    if len(encoded) > max_length:
+        raise ValueError(
+            f"formatted author reference note ({len(encoded)} chars) exceeds maximum length of {max_length}"
+        )
+    return encoded
+
+
+def merge_hydrated_reference_note(
+    original_note: str | None,
+    candidate_note: str | None,
+    *,
+    max_length: int = MAX_REFERENCE_NOTE_CHARS,
+) -> str | None:
+    """Preserve canonical author rubric/scope intact and isolate opaque endpoint prose behind the boundary."""
+    original = parse_reference_note(original_note)
+    has_author_header = bool(original.author_rubric_components) or original.author_scope is not None
+
+    if has_author_header:
+        header = _encode_canonical_author_header(
+            answer_components=original.author_rubric_components,
+            scope=original.author_scope,
+        )
+        assert header is not None
+        if len(header) > max_length:
+            raise ValueError(
+                f"author rubric header ({len(header)} chars) exceeds maximum length of {max_length}"
+            )
+        if candidate_note is None or not candidate_note.strip():
+            return header
+        prefix = f"{header}\n\n{_SUPPLEMENTARY_BOUNDARY_HEADER}\n"
+        remaining = max_length - len(prefix)
+        if remaining <= 0:
+            return header
+        bounded_candidate = candidate_note[:remaining]
+        if not bounded_candidate.strip():
+            return header
+        return f"{prefix}{bounded_candidate}"
+
+    if candidate_note is None or not candidate_note.strip():
+        return candidate_note
+    if _starts_with_header_or_boundary_prefix(candidate_note):
+        prefix = f"{_SUPPLEMENTARY_BOUNDARY_HEADER}\n"
+        remaining = max_length - len(prefix)
+        if remaining <= 0:
+            raise ValueError(f"max_length ({max_length}) is too small for supplementary boundary")
+        return f"{prefix}{candidate_note[:remaining]}"
+    return candidate_note[:max_length]
 
 
 class ExpectedAnswerComponent(BaseModel):
@@ -100,7 +385,11 @@ class ExpectedAnswerComponent(BaseModel):
     model_config = _FAST_JUDGE_MODEL_CONFIG
 
     component_id: str = Field(min_length=1)
-    is_correct: bool
+    status: ExpectedComponentStatus
+
+    @property
+    def is_correct(self) -> bool:
+        return self.status == "correct"
 
 
 class ExcessiveAnswerComponent(BaseModel):
@@ -145,6 +434,7 @@ class FastJudgeAssessment(BaseModel):
 class FastJudgeMessages:
     system_prompt: str
     user_prompt: str
+    expected_component_ids: tuple[str, ...] = ()
 
 
 def build_fast_judge_messages(
@@ -155,47 +445,179 @@ def build_fast_judge_messages(
 ) -> FastJudgeMessages:
     """Build authoritative instructions and a separate citation-free payload."""
 
+    parsed_note = parse_reference_note(reference_answer.note)
+    expected_component_ids = tuple(
+        f"c{index}" for index in range(1, len(parsed_note.author_rubric_components) + 1)
+    )
     payload: dict[str, object] = {
         "query": query.text,
         "reference_answer": reference_answer.text,
-        "reference_note": reference_answer.note,
+        "reference_note": parsed_note.supplementary_note,
         "miner_answer": miner_response.answer_text,
         "miner_note": miner_response.note,
     }
+    if parsed_note.author_rubric_components:
+        payload["author_rubric_components"] = [
+            {"component_id": component_id, "requirement": requirement}
+            for component_id, requirement in zip(
+                expected_component_ids,
+                parsed_note.author_rubric_components,
+                strict=True,
+            )
+        ]
+    if parsed_note.author_scope is not None:
+        payload["author_scope"] = parsed_note.author_scope
     if query.output_schema is not None:
         payload["output_contract"] = query.output_schema
     return FastJudgeMessages(
-        system_prompt=_FAST_JUDGE_SYSTEM_PROMPT,
+        system_prompt=FAST_JUDGE_SYSTEM_PROMPT,
         user_prompt="Payload:\n" + json.dumps(payload, ensure_ascii=False, indent=2),
+        expected_component_ids=expected_component_ids,
     )
 
 
-def build_fast_score_evidence(assessment: FastJudgeAssessment) -> FastScoreEvidence:
-    """Retain a validated judgment with its deterministic precision and recall."""
-    correct = sum(component.is_correct for component in assessment.expected_components)
-    precision = 0.0 if correct == 0 else correct / (correct + len(assessment.excessive_components))
-    recall = correct / len(assessment.expected_components)
-    return FastScoreEvidence(
-        expected_components=tuple(
-            FastScoreExpectedComponent(
-                component_id=component.component_id,
-                is_correct=component.is_correct,
+def validate_fast_judge_assessment(
+    assessment: FastJudgeAssessment,
+    *,
+    expected_component_ids: Sequence[str] = (),
+) -> FastJudgeAssessment:
+    """Enforce exact ordered, unpadded positional rubric slot IDs (c1..ck) when an author rubric is present."""
+    if not expected_component_ids:
+        return assessment
+    required = list(expected_component_ids)
+    actual = [component.component_id for component in assessment.expected_components]
+    if actual != required:
+        raise ValueError(
+            f"expected_components must match exact ordered rubric component IDs {required}; got {actual}"
+        )
+    return assessment
+
+
+def fast_judge_postprocessor(
+    *,
+    expected_component_ids: Sequence[str] = (),
+) -> Callable[[LlmResponse], PostprocessResult]:
+    """Build a structured-output postprocessor enforcing schema and exact ordered rubric slot IDs."""
+    base = pydantic_postprocessor(FastJudgeAssessment)
+    required_ids = tuple(expected_component_ids)
+
+    def _postprocess(response: LlmResponse) -> PostprocessResult:
+        result = base(response)
+        if not result.ok or not required_ids:
+            return result
+        assessment = FastJudgeAssessment.model_validate(result.processed)
+        try:
+            validated = validate_fast_judge_assessment(
+                assessment,
+                expected_component_ids=required_ids,
             )
-            for component in assessment.expected_components
-        ),
-        excessive_components=tuple(
-            FastScoreExcessiveComponent(component_id=component.component_id)
-            for component in assessment.excessive_components
-        ),
+        except ValueError as exc:
+            reason = str(exc)
+            return PostprocessResult(
+                ok=False,
+                retryable=True,
+                reason=reason,
+                processed=None,
+                recovery=PostprocessRecovery(
+                    kind="retry_with_feedback",
+                    failure_reason=reason,
+                ),
+            )
+        return PostprocessResult(ok=True, retryable=False, reason=None, processed=validated)
+
+    return _postprocess
+
+
+def _project_wrong_component_ids(
+    assessment: FastJudgeAssessment,
+    *,
+    expected_id_keys: frozenset[str],
+    judge_excessive_keys: frozenset[str],
+) -> tuple[FastScoreExcessiveComponent, ...]:
+    """Project incorrect_attempted slots into disjoint wrong:<id> IDs independently of input order."""
+    pending_bases = [
+        f"wrong:{component.component_id.strip()}"
+        for component in assessment.expected_components
+        if component.status == "incorrect_attempted"
+        and f"wrong:{component.component_id.strip()}".casefold() not in judge_excessive_keys
+    ]
+    reserved_base_keys = frozenset(base.casefold() for base in pending_bases)
+    allocated_projected_keys: set[str] = set()
+    projected: list[FastScoreExcessiveComponent] = []
+    for base in pending_bases:
+        base_key = base.casefold()
+        if base_key not in expected_id_keys and base_key not in allocated_projected_keys:
+            projected_id = base
+        else:
+            suffix = 2
+            while True:
+                candidate = f"{base}#{suffix}"
+                candidate_key = candidate.casefold()
+                if (
+                    candidate_key not in expected_id_keys
+                    and candidate_key not in judge_excessive_keys
+                    and candidate_key not in reserved_base_keys
+                    and candidate_key not in allocated_projected_keys
+                ):
+                    projected_id = candidate
+                    break
+                suffix += 1
+        projected.append(FastScoreExcessiveComponent(component_id=projected_id))
+        allocated_projected_keys.add(projected_id.casefold())
+    return tuple(projected)
+
+
+def build_fast_score_evidence(
+    assessment: FastJudgeAssessment,
+    *,
+    expected_component_ids: Sequence[str] = (),
+) -> FastScoreEvidence:
+    """Retain a wire-compatible judgment with deterministic precision and recall."""
+    validated = validate_fast_judge_assessment(
+        assessment,
+        expected_component_ids=expected_component_ids,
+    )
+    expected_components = tuple(
+        FastScoreExpectedComponent(
+            component_id=component.component_id,
+            is_correct=component.is_correct,
+        )
+        for component in validated.expected_components
+    )
+    expected_id_keys = frozenset(component.component_id.strip().casefold() for component in expected_components)
+    judge_excessive = tuple(
+        FastScoreExcessiveComponent(component_id=excessive.component_id)
+        for excessive in validated.excessive_components
+    )
+    judge_excessive_keys = frozenset(excessive.component_id.strip().casefold() for excessive in judge_excessive)
+    projected_wrong = _project_wrong_component_ids(
+        validated,
+        expected_id_keys=expected_id_keys,
+        judge_excessive_keys=judge_excessive_keys,
+    )
+    excessive_components = judge_excessive + projected_wrong
+    correct = sum(component.is_correct for component in expected_components)
+    precision = 0.0 if correct == 0 else correct / (correct + len(excessive_components))
+    recall = correct / len(expected_components)
+    return FastScoreEvidence(
+        expected_components=expected_components,
+        excessive_components=excessive_components,
         precision=precision,
         recall=recall,
     )
 
 
-def calculate_fast_f1(assessment: FastJudgeAssessment) -> float:
+def calculate_fast_f1(
+    assessment: FastJudgeAssessment,
+    *,
+    expected_component_ids: Sequence[str] = (),
+) -> float:
     """Compute DeepSearchQA-style component F1 from a validated judgment."""
 
-    return build_fast_score_evidence(assessment).computed_f1
+    return build_fast_score_evidence(
+        assessment,
+        expected_component_ids=expected_component_ids,
+    ).computed_f1
 
 
 def _normalized_component_ids(component_ids: Iterable[str]) -> tuple[str, ...]:
@@ -206,12 +628,22 @@ def _normalized_component_ids(component_ids: Iterable[str]) -> tuple[str, ...]:
 
 
 __all__ = [
+    "FAST_JUDGE_SYSTEM_PROMPT",
+    "FAST_RUBRIC_SLOT_POLICY_VERSION",
     "FAST_SCORING_VERSION",
+    "MAX_REFERENCE_NOTE_CHARS",
     "ExcessiveAnswerComponent",
     "ExpectedAnswerComponent",
+    "ExpectedComponentStatus",
     "FastJudgeAssessment",
     "FastJudgeMessages",
+    "ParsedReferenceNote",
     "build_fast_judge_messages",
     "build_fast_score_evidence",
     "calculate_fast_f1",
+    "fast_judge_postprocessor",
+    "format_author_reference_note",
+    "merge_hydrated_reference_note",
+    "parse_reference_note",
+    "validate_fast_judge_assessment",
 ]

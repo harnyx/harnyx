@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -39,6 +39,7 @@ from harnyx_commons.llm.schema import (
     LlmMessageContentPart,
     LlmRequest,
     LlmResponse,
+    PostprocessResult,
     Timeout,
 )
 from harnyx_commons.miner_task_fast_scoring import (
@@ -47,6 +48,8 @@ from harnyx_commons.miner_task_fast_scoring import (
     build_fast_judge_messages,
     build_fast_score_evidence,
     calculate_fast_f1,
+    fast_judge_postprocessor,
+    validate_fast_judge_assessment,
 )
 
 _MAX_RENDERED_CITATIONS = 200
@@ -483,8 +486,13 @@ class EvaluationScoringService:
             user_prompt=messages.user_prompt,
             output_model=FastJudgeAssessment,
             use_case="miner_task_fast_correctness_judge",
+            postprocessor=fast_judge_postprocessor(expected_component_ids=messages.expected_component_ids),
         )
-        score = calculate_fast_f1(judged.output)
+        assessment = validate_fast_judge_assessment(
+            judged.output,
+            expected_component_ids=messages.expected_component_ids,
+        )
+        score = calculate_fast_f1(assessment, expected_component_ids=messages.expected_component_ids)
         reasoning = _build_single_judge_reasoning(judged)
         return EvaluationScoringResult(
             score_breakdown=ScoreBreakdown(
@@ -493,7 +501,14 @@ class EvaluationScoringService:
                 scoring_version=F1_DEEP_SCORING_VERSION if include_f1_evidence else FAST_SCORING_VERSION,
                 reasoning=reasoning,
                 f1_score=score if include_f1_evidence else None,
-                f1_score_evidence=build_fast_score_evidence(judged.output) if include_f1_evidence else None,
+                f1_score_evidence=(
+                    build_fast_score_evidence(
+                        assessment,
+                        expected_component_ids=messages.expected_component_ids,
+                    )
+                    if include_f1_evidence
+                    else None
+                ),
             ),
             judge_usage=judged.judge_usage,
             provider_evidence=judged.provider_evidence,
@@ -583,6 +598,7 @@ class EvaluationScoringService:
         user_prompt: str,
         output_model: type[_JudgeOutputT],
         use_case: str,
+        postprocessor: Callable[[LlmResponse], PostprocessResult] | None = None,
     ) -> _StructuredJudgeResult[_JudgeOutputT]:
         last_error: LlmRetryExhaustedError | None = None
         failed_candidate_usage: list[JudgeUsageSummary] = []
@@ -597,6 +613,7 @@ class EvaluationScoringService:
                 user_prompt=user_prompt,
                 output_model=output_model,
                 use_case=use_case,
+                postprocessor=postprocessor,
                 internal_metadata={
                     "scoring_invocation_id": invocation_id,
                     "candidate_model": model,
@@ -674,6 +691,7 @@ class EvaluationScoringService:
         output_model: type[BaseModel],
         use_case: str,
         internal_metadata: dict[str, object],
+        postprocessor: Callable[[LlmResponse], PostprocessResult] | None = None,
     ) -> LlmRequest:
         return LlmRequest(
             provider=self._config.provider,
@@ -690,7 +708,7 @@ class EvaluationScoringService:
             ),
             output_mode="structured",
             output_schema=output_model,
-            postprocessor=pydantic_postprocessor(output_model),
+            postprocessor=postprocessor if postprocessor is not None else pydantic_postprocessor(output_model),
             temperature=self._config.temperature,
             max_output_tokens=self._config.max_output_tokens,
             reasoning_effort=self._config.reasoning_effort,

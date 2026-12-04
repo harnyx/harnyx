@@ -335,7 +335,7 @@ async def test_competition_scoring_retains_universal_f1_without_changing_native_
     )
     outcomes = [
         _fast_response(
-            expected_components=[{"component_id": "value", "is_correct": True}],
+            expected_components=[{"component_id": "value", "status": "correct"}],
             excessive_components=[{"component_id": "extra"}],
             prompt_tokens=10,
             completion_tokens=2,
@@ -376,7 +376,7 @@ async def test_deep_competition_cannot_succeed_with_only_f1_and_retains_its_judg
     provider = FastSequenceLlmProvider(
         [
             _fast_response(
-                expected_components=[{"component_id": "value", "is_correct": True}],
+                expected_components=[{"component_id": "value", "status": "correct"}],
                 excessive_components=[],
                 prompt_tokens=10,
                 completion_tokens=2,
@@ -1514,10 +1514,10 @@ async def test_fast_scoring_uses_one_citation_free_component_judgment() -> None:
         [
             _fast_response(
                 expected_components=[
-                    {"component_id": "alpha", "is_correct": True},
-                    {"component_id": "beta", "is_correct": True},
-                    {"component_id": "gamma", "is_correct": False},
-                    {"component_id": "delta", "is_correct": False},
+                    {"component_id": "alpha", "status": "correct"},
+                    {"component_id": "beta", "status": "correct"},
+                    {"component_id": "gamma", "status": "omitted"},
+                    {"component_id": "delta", "status": "omitted"},
                 ],
                 excessive_components=[{"component_id": "epsilon"}],
                 reasoning_text="Component comparison complete.",
@@ -1572,8 +1572,8 @@ async def test_fast_scoring_returns_zero_when_no_expected_component_is_correct()
         [
             _fast_response(
                 expected_components=[
-                    {"component_id": "Mercury", "is_correct": False},
-                    {"component_id": "Venus", "is_correct": False},
+                    {"component_id": "Mercury", "status": "omitted"},
+                    {"component_id": "Venus", "status": "omitted"},
                 ],
                 excessive_components=[{"component_id": "Mars"}],
             )
@@ -1630,7 +1630,7 @@ async def test_fast_scoring_preserves_structured_answer_contract_and_note_rules(
     llm = FastSequenceLlmProvider(
         [
             _fast_response(
-                expected_components=[{"component_id": "capital", "is_correct": True}],
+                expected_components=[{"component_id": "capital", "status": "correct"}],
                 excessive_components=[],
             )
         ]
@@ -1667,7 +1667,7 @@ async def test_fast_scoring_schema_rejects_invalid_component_sets_with_retry_fee
     llm = FastSequenceLlmProvider(
         [
             _fast_response(
-                expected_components=[{"component_id": "expected", "is_correct": True}],
+                expected_components=[{"component_id": "expected", "status": "correct"}],
                 excessive_components=[],
             )
         ]
@@ -1680,33 +1680,37 @@ async def test_fast_scoring_schema_rejects_invalid_component_sets_with_retry_fee
     request = llm.requests[0]
     invalid_payloads = (
         {
-            "expected_components": [{"component_id": "expected", "is_correct": True, "extra": "no"}],
-            "excessive_components": [],
-        },
-        {
-            "expected_components": [{"component_id": "expected", "is_correct": 1}],
-            "excessive_components": [],
-        },
-        {
-            "expected_components": [{"component_id": "   ", "is_correct": True}],
-            "excessive_components": [],
-        },
-        {
-            "expected_components": [
-                {"component_id": "Expected", "is_correct": True},
-                {"component_id": " expected ", "is_correct": False},
-            ],
+            "expected_components": [{"component_id": "expected", "status": "correct", "extra": "no"}],
             "excessive_components": [],
         },
         {
             "expected_components": [{"component_id": "expected", "is_correct": True}],
+            "excessive_components": [],
+        },
+        {
+            "expected_components": [{"component_id": "expected", "status": "wrong"}],
+            "excessive_components": [],
+        },
+        {
+            "expected_components": [{"component_id": "   ", "status": "correct"}],
+            "excessive_components": [],
+        },
+        {
+            "expected_components": [
+                {"component_id": "Expected", "status": "correct"},
+                {"component_id": " expected ", "status": "omitted"},
+            ],
+            "excessive_components": [],
+        },
+        {
+            "expected_components": [{"component_id": "expected", "status": "correct"}],
             "excessive_components": [
                 {"component_id": "Extra"},
                 {"component_id": " extra "},
             ],
         },
         {
-            "expected_components": [{"component_id": "Expected", "is_correct": True}],
+            "expected_components": [{"component_id": "Expected", "status": "correct"}],
             "excessive_components": [{"component_id": " expected "}],
         },
     )
@@ -1719,12 +1723,59 @@ async def test_fast_scoring_schema_rejects_invalid_component_sets_with_retry_fee
         assert result.recovery.kind == "retry_with_feedback"
 
 
+async def test_fast_scoring_enforces_exact_rubric_slot_ids_through_postprocessor() -> None:
+    """Fixed author rubrics must reject renamed or missing slot IDs with retry feedback."""
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name both items.", fast=True),
+        reference_answer=ReferenceAnswer(
+            text="Alpha and Beta.",
+            note='Required final-answer components: ["Alpha", "Beta"]\nScope: "exact names"',
+        ),
+    )
+    llm = FastSequenceLlmProvider(
+        [
+            _fast_response(
+                expected_components=[
+                    {"component_id": "c1", "status": "correct"},
+                    {"component_id": "c2", "status": "incorrect_attempted"},
+                ],
+                excessive_components=[],
+            )
+        ]
+    )
+    service = EvaluationScoringService(
+        llm_provider=llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    score = await service.score(task=task, response=Response(text="Alpha and Gamma."))
+    assert score.total_score == pytest.approx(0.5)
+
+    request = llm.requests[0]
+    renamed_result = request.postprocessor(
+        _raw_structured_response(
+            {
+                "expected_components": [
+                    {"component_id": "alpha", "status": "correct"},
+                    {"component_id": "beta", "status": "incorrect_attempted"},
+                ],
+                "excessive_components": [],
+            }
+        )
+    )
+    assert renamed_result.ok is False
+    assert renamed_result.retryable is True
+    assert renamed_result.recovery is not None
+    assert renamed_result.recovery.kind == "retry_with_feedback"
+
+
 async def test_fast_scoring_reuses_fallback_usage_trace_and_terminal_failure() -> None:
     """Future failure: fast mode must retain scorer fallback accounting and exhaustion."""
     primary_error = LlmRetryExhaustedError(
         "primary exhausted",
         response=_fast_response(
-            expected_components=[{"component_id": "answer", "is_correct": False}],
+            expected_components=[{"component_id": "answer", "status": "incorrect_attempted"}],
             excessive_components=[],
             prompt_tokens=7,
             completion_tokens=3,
@@ -1735,7 +1786,7 @@ async def test_fast_scoring_reuses_fallback_usage_trace_and_terminal_failure() -
         retry_reasons=("structured output invalid",),
     )
     fallback_response = _fast_response(
-        expected_components=[{"component_id": "answer", "is_correct": True}],
+        expected_components=[{"component_id": "answer", "status": "correct"}],
         excessive_components=[],
         prompt_tokens=11,
         completion_tokens=4,

@@ -84,9 +84,18 @@ async def test_broken_frozen_structured_contract_is_not_a_repairable_reference_e
 
 
 @pytest.mark.parametrize("answer_text,note", [("misplaced report [[1]]", None), (None, None), (None, " ")])
-async def test_structured_report_cannot_be_silently_lost(answer_text, note):
+async def test_structured_report_cannot_be_misplaced_or_empty(answer_text, note):
     packet = author_reference(True).model_copy(update={"answer_text": answer_text, "note": note})
     with pytest.raises(ReferenceValidationError, match="complete research report in note"):
+        await render_author_reference(draft(True), packet)
+
+
+async def test_oversize_structured_research_report_raises_validation_error_instead_of_truncating():
+    """An 80,000-char structured report plus rubric header must reject rather than silently slice prose."""
+    full_limit_report = ("x" * (80_000 - len(" [[1]]"))) + " [[1]]"
+    assert len(full_limit_report) == 80_000
+    packet = author_reference(True).model_copy(update={"note": full_limit_report})
+    with pytest.raises(ReferenceValidationError, match="exceeds maximum length"):
         await render_author_reference(draft(True), packet)
 
 
