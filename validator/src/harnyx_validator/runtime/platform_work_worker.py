@@ -445,6 +445,7 @@ class PlatformWorkWorker:
         task = self._task
         if task is None:
             return
+        deadline = self._monotonic_clock() + max(timeout, 0.0)
         self._stop.set()
         self._request_all_artifact_groups_close()
         try:
@@ -455,7 +456,31 @@ class PlatformWorkWorker:
             await self._cancel_work_request_task()
             await self._cancel_scoring_tasks()
             await self._cancel_artifact_group_tasks()
+            await self._flush_pending_submissions(deadline=deadline)
             self._task = None
+
+    async def _flush_pending_submissions(self, *, deadline: float) -> None:
+        try:
+            self._load_recovery_batch()
+        except Exception:
+            logger.warning("skipping pending submission recovery load during shutdown", exc_info=True)
+            return
+        if self._pending_executions:
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(self._submit_pending_executions(), timeout=remaining)
+                except TimeoutError:
+                    logger.warning("pending execution flush timed out during shutdown; preserved on disk for replay")
+                    return
+        if self._results_pending_submission:
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(self._submit_results_pending_submission(), timeout=remaining)
+                except TimeoutError:
+                    logger.warning("pending result flush timed out during shutdown; preserved on disk for replay")
+                    return
 
     @property
     def running(self) -> bool:
@@ -565,6 +590,8 @@ class PlatformWorkWorker:
             if self._pending_executions or self._results_pending_submission:
                 return
             self._durability_failed = False
+        if self._stop.is_set():
+            return
         self._consume_completed_scoreable_execution_request()
         if self._scoreable_execution_request_task is None and self._monotonic_clock() >= self._next_scoring_request_at:
             self._start_scoreable_execution_request()
@@ -644,7 +671,7 @@ class PlatformWorkWorker:
             logger.warning("periodic validator cleanup failed", exc_info=exc)
 
     def _maybe_start_periodic_cleanup(self) -> None:
-        if self._periodic_cleanup is None or self._cleanup_task is not None:
+        if self._stop.is_set() or self._periodic_cleanup is None or self._cleanup_task is not None:
             return
         now = self._monotonic_clock()
         if now < self._next_cleanup_at:
@@ -817,6 +844,7 @@ class PlatformWorkWorker:
             group.close_requested.set()
 
     async def _cancel_artifact_group_tasks(self) -> None:
+        self._collect_artifact_group_results()
         tasks = tuple(
             group.task for group in self._active_artifacts.values() if group.task is not None and not group.task.done()
         )
@@ -824,14 +852,17 @@ class PlatformWorkWorker:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._collect_artifact_group_results()
         self._active_artifacts.clear()
 
     async def _cancel_scoring_tasks(self) -> None:
+        self._collect_scoring_results()
         tasks = tuple(task for task in self._active_scoring if not task.done())
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._collect_scoring_results()
         self._active_scoring.clear()
 
     def _collect_artifact_group_results(self) -> None:
@@ -962,6 +993,8 @@ class PlatformWorkWorker:
             if not task.done():
                 continue
             record = self._active_scoring.pop(task)
+            if task.cancelled():
+                continue
             try:
                 result = task.result()
             except Exception as exc:

@@ -2592,3 +2592,230 @@ async def test_periodic_cleanup_passes_active_artifact_content_hashes_until_grou
     await worker.run_once()
     assert cleanup_calls == [frozenset({artifact.content_hash}), frozenset()]
 
+
+async def test_platform_work_worker_stop_stops_admissions_and_flushes_pending_submissions() -> None:
+    """Future failure: shutdown must flush durable pending submissions before exiting and stop new admissions."""
+    batch_id = uuid4()
+    artifact = _artifact(uid=9)
+    task = _task("flush-on-stop")
+    execution = _platform_execution(batch_id=batch_id, artifact=artifact, task=task)
+    result = _platform_result(_assignment(batch_id=batch_id, artifact=artifact, task=_task("flush-result")))
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.persisted: list[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] = []
+            self.acknowledged: list[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] = []
+
+        def persist_pending(self, item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            self.persisted.append(item)
+
+        def acknowledge_pending(self, item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            self.acknowledged.append(item)
+
+        def pending_submissions(self):
+            return iter(())
+
+    class _Platform:
+        def __init__(self) -> None:
+            self.submitted_executions: list[PlatformOwnedTaskExecution] = []
+            self.submitted_results: list[PlatformOwnedTaskResult] = []
+            self.work_requests = 0
+
+        async def request_miner_task_work(self, **_kwargs: object) -> tuple[MinerTaskWorkAssignment, ...]:
+            self.work_requests += 1
+            return ()
+
+        def submit_miner_task_work_executions(
+            self, executions: tuple[PlatformOwnedTaskExecution, ...]
+        ) -> tuple[object, ...]:
+            self.submitted_executions.extend(executions)
+            return tuple(_ack(item) for item in executions)
+
+        def submit_miner_task_work_results(
+            self, results: tuple[PlatformOwnedTaskResult, ...]
+        ) -> tuple[object, ...]:
+            self.submitted_results.extend(results)
+            return tuple(_ack(item) for item in results)
+
+    recorder = _Recorder()
+    platform = _Platform()
+    worker = PlatformWorkWorker(
+        platform=platform,  # type: ignore[arg-type]
+        execute_artifact_assignments=_unexpected_execute_artifact_assignments,
+        target_concurrency=2,
+        max_active_artifacts=1,
+        poll_interval_seconds=60.0,
+        submission_store=recorder,
+    )
+    worker.start()
+    await asyncio.sleep(0.02)
+    requests_before_stop = platform.work_requests
+
+    worker._persist_pending(execution)
+    worker._pending_executions.append(execution)
+    worker._persist_pending(result)
+    worker._results_pending_submission.append(result)
+
+    await worker.stop(timeout=2.0)
+
+    assert platform.submitted_executions == [execution]
+    assert platform.submitted_results == [result]
+    assert recorder.acknowledged == [execution, result]
+    assert worker._pending_executions == []
+    assert worker._results_pending_submission == []
+    assert platform.work_requests == requests_before_stop
+
+
+async def test_platform_work_worker_stop_preserves_unflushed_pending_submissions_on_timeout() -> None:
+    """Future failure: a stalled flush during shutdown must exit within budget and keep durable state unacknowledged."""
+    import threading
+
+    batch_id = uuid4()
+    artifact = _artifact(uid=10)
+    execution = _platform_execution(batch_id=batch_id, artifact=artifact, task=_task("slow-flush"))
+    release_submit = threading.Event()
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.acknowledged: list[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] = []
+
+        def persist_pending(self, _item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            return None
+
+        def acknowledge_pending(self, item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            self.acknowledged.append(item)
+
+        def pending_submissions(self):
+            return iter(())
+
+    class _SlowPlatform:
+        async def request_miner_task_work(self, **_kwargs: object) -> tuple[MinerTaskWorkAssignment, ...]:
+            return ()
+
+        def submit_miner_task_work_executions(
+            self, _executions: tuple[PlatformOwnedTaskExecution, ...]
+        ) -> tuple[object, ...]:
+            release_submit.wait(timeout=2.0)
+            return ()
+
+    recorder = _Recorder()
+    worker = PlatformWorkWorker(
+        platform=_SlowPlatform(),  # type: ignore[arg-type]
+        execute_artifact_assignments=_unexpected_execute_artifact_assignments,
+        target_concurrency=1,
+        max_active_artifacts=1,
+        poll_interval_seconds=60.0,
+        submission_store=recorder,
+    )
+    worker.start()
+    await asyncio.sleep(0.02)
+    worker._pending_executions.append(execution)
+
+    try:
+        await asyncio.wait_for(worker.stop(timeout=0.1), timeout=1.0)
+    finally:
+        release_submit.set()
+
+    assert recorder.acknowledged == []
+    assert worker._pending_executions == [execution]
+
+
+async def test_platform_work_worker_stop_collects_scoring_and_artifact_results_finishing_in_cancel_race() -> None:
+    """Future failure: tasks finishing during shutdown cancellation must still persist and flush durable outputs."""
+    batch_id = uuid4()
+    artifact = _artifact(uid=11)
+    execution = _platform_execution(batch_id=batch_id, artifact=artifact, task=_task("race-artifact"))
+    scoring_execution = _platform_execution(batch_id=batch_id, artifact=artifact, task=_task("race-scoring"))
+    scoring_result = _platform_result(_assignment(batch_id=batch_id, artifact=artifact, task=scoring_execution.task))
+    scoring_started = asyncio.Event()
+    artifact_started = asyncio.Event()
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.persisted: list[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] = []
+            self.acknowledged: list[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] = []
+
+        def persist_pending(self, item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            self.persisted.append(item)
+
+        def acknowledge_pending(self, item: PlatformOwnedTaskExecution | PlatformOwnedTaskResult) -> None:
+            self.acknowledged.append(item)
+
+        def pending_submissions(self):
+            return iter(())
+
+    class _Platform:
+        def __init__(self) -> None:
+            self.submitted_executions: list[PlatformOwnedTaskExecution] = []
+            self.submitted_results: list[PlatformOwnedTaskResult] = []
+            self.scoring_offered = False
+            self.work_offered = False
+
+        async def request_miner_task_work(self, **_kwargs: object) -> tuple[MinerTaskWorkAssignment, ...]:
+            if not self.work_offered:
+                self.work_offered = True
+                return (_assignment(batch_id=batch_id, artifact=artifact, task=execution.task),)
+            return ()
+
+        def request_scoreable_miner_task_work_executions(
+            self, **_kwargs: object
+        ) -> tuple[PlatformOwnedTaskExecution, ...]:
+            if not self.scoring_offered:
+                self.scoring_offered = True
+                return (scoring_execution,)
+            return ()
+
+        def submit_miner_task_work_executions(
+            self, executions: tuple[PlatformOwnedTaskExecution, ...]
+        ) -> tuple[object, ...]:
+            self.submitted_executions.extend(executions)
+            return tuple(_ack(item) for item in executions)
+
+        def submit_miner_task_work_results(
+            self, results: tuple[PlatformOwnedTaskResult, ...]
+        ) -> tuple[object, ...]:
+            self.submitted_results.extend(results)
+            return tuple(_ack(item) for item in results)
+
+    async def execute_artifact(_artifact_id, assigned_work, _close_requested, result_queue):
+        await assigned_work.take_for_startup()
+        artifact_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            result_queue.put_nowait(execution)
+            raise
+
+    async def score_execution(_exec: PlatformOwnedTaskExecution) -> PlatformOwnedTaskResult:
+        scoring_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Simulates a scoring task that finishes returning its result in the cancellation race.
+            return scoring_result
+        raise AssertionError("unreachable")
+
+    recorder = _Recorder()
+    platform = _Platform()
+    worker = PlatformWorkWorker(
+        platform=platform,  # type: ignore[arg-type]
+        execute_artifact_assignments=execute_artifact,
+        score_execution_by_model=_score_execution_by_model(score_execution),
+        scoring_slot_config=_single_model_scoring_config(),
+        target_concurrency=2,
+        max_active_artifacts=1,
+        poll_interval_seconds=0.01,
+        submission_store=recorder,
+    )
+    worker.start()
+    await asyncio.wait_for(artifact_started.wait(), timeout=2.0)
+    await asyncio.wait_for(scoring_started.wait(), timeout=2.0)
+
+    await worker.stop(timeout=2.0)
+
+    assert execution in recorder.persisted
+    assert scoring_result in recorder.persisted
+    assert platform.submitted_executions == [execution]
+    assert platform.submitted_results == [scoring_result]
+    assert recorder.acknowledged == [execution, scoring_result]
+
