@@ -142,3 +142,46 @@ def test_probe_delivery_is_signed_and_does_not_change_normal_registration(monkey
     for request in requests:
         _assert_signed_body(request, keypair)
     assert "storage_probe" not in json.loads(requests[-1].content)
+
+
+def test_cgroup_probe_delivery_is_signed_and_does_not_change_normal_registration(monkeypatch):
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from harnyx_commons.cgroup_diagnostics import CgroupProbeReport
+
+    requests = []
+    original_client = httpx.Client
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(422 if "cgroup_probe" in json.loads(request.content) else 200)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handler), **kwargs,
+    ))
+    keypair = bt.Keypair.create_from_uri("//Alice")
+    client = PlatformRegistrationClient("https://platform.invalid", keypair)
+    metadata = ValidatorRegistrationMetadata(validator_version=VALIDATOR_RELEASE_VERSION)
+    report = CgroupProbeReport(
+        probe_id=uuid4(),
+        checked_at=datetime.now(UTC),
+        status="succeeded",
+        active_mode="isolated",
+        stage="complete",
+        cleanup="succeeded",
+        query_memory_limits_mib=(384, 384, 384),
+        docker_engine_version="28.5.2",
+        docker_api_version="1.51",
+        cgroup_version="2",
+        cgroup_driver="systemd",
+        sandbox_image_id="sha256:" + ("a" * 64),
+        isolation_label="v1",
+    )
+    with pytest.raises(RegistrationError):
+        client.register("https://validator.invalid", metadata, cgroup_probe=report)
+    client.register("https://validator.invalid", metadata)
+    for request in requests:
+        _assert_signed_body(request, keypair)
+    assert "cgroup_probe" in json.loads(requests[0].content)
+    assert "cgroup_probe" not in json.loads(requests[-1].content)

@@ -6,14 +6,15 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from harnyx_commons.domain.competition_input import CompetitionInputDownload
-from harnyx_commons.sandbox.docker import DockerSandboxManager
+from harnyx_commons.sandbox.docker import CgroupIsolationSetupError, DockerSandboxManager
 from harnyx_commons.sandbox.manager import SandboxDeployment, SandboxStartError
 from harnyx_commons.sandbox.options import BlockIOLimits, SandboxOptions
 from harnyx_commons.sandbox.state import resolve_artifact_state_mount
@@ -71,6 +72,28 @@ def read_docker_server_version() -> DockerServerVersion:
     return DockerServerVersion.model_validate_json(result.stdout)
 
 
+class DockerCgroupInfo(BaseModel):
+    version: str | None = Field(default=None, alias="CgroupVersion", max_length=32)
+    driver: str | None = Field(default=None, alias="CgroupDriver", max_length=64)
+
+    @field_validator("version", "driver", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: object) -> object:
+        del cls
+        if value is None or not isinstance(value, str):
+            return value
+        normalized = value.strip()
+        return normalized or None
+
+
+def read_docker_cgroup_info() -> DockerCgroupInfo:
+    result = subprocess.run(
+        ["docker", "info", "--format", "{{json .}}"],  # noqa: S607
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    return DockerCgroupInfo.model_validate_json(result.stdout)
+
+
 class ArtifactStorageSandboxManager:
     def __init__(
         self,
@@ -83,10 +106,14 @@ class ArtifactStorageSandboxManager:
         pool_name: str = "harnyx-artifact-storage",
         image_bytes: int = IMAGE_BYTES,
         state_dir: Path | None = None,
+        should_use_cgroup_isolation: Callable[[], bool] | None = None,
+        on_cgroup_isolation_fallback: Callable[[CgroupIsolationSetupError], None] | None = None,
     ) -> None:
         if iops <= 0 or bytes_per_second <= 0:
             raise ValueError("artifact I/O limits must be positive")
         self._state_dir = state_dir
+        self._should_use_cgroup_isolation = should_use_cgroup_isolation
+        self._on_cgroup_isolation_fallback = on_cgroup_isolation_fallback
         self._verified_inputs = VerifiedInputFiles()
         self._workspace_inputs: dict[tuple[str, str], Path] = {}
         self._input_roots: dict[str, tuple[Path, str]] = {}
@@ -103,12 +130,17 @@ class ArtifactStorageSandboxManager:
         self._lifecycle_lock = threading.Lock()
         self._preparations = threading.Condition()
         self._preparing: dict[str, int] = {}
+        self._stopping = 0
         self._ready = False
         self._helper_started = False
         self._claimed = False
         self._uncertain_creation = False
+        self._uncertain_stop = False
         self.stage = "initialization"
         self._deployments: dict[str, str] = {}
+        self._gate_deployments: dict[str, str] = {}
+        self._uncertain_containers: set[str] = set()
+        self._uncertain_gate_volumes: set[str] = set()
 
     def _run(self, *args: str, data: str | None = None) -> str:
         self.stage = "docker " + " ".join(args[:2])
@@ -211,6 +243,8 @@ class ArtifactStorageSandboxManager:
                 labels=sandbox_labels, name_prefix=sandbox_name_prefix,
             ):
                 raise RuntimeError("stale sandbox removal unconfirmed; storage recovery blocked")
+            if not self._docker_manager.cleanup_stale_gate_volumes(labels=sandbox_labels):
+                raise RuntimeError("stale sandbox gate volume removal unconfirmed; storage recovery blocked")
             for slot in self._request(Request(action="list")).slots:
                 self._reclaim(slot)
             # A real prepare/mount/cleanup proves permissions and utilities at
@@ -350,22 +384,60 @@ class ArtifactStorageSandboxManager:
                                       volume_subpath_mounts=(*options.volume_subpath_mounts, *mount.volume_subpaths))
                     with self._preparations:
                         self._input_roots[options.container_name] = (root, self._filesystem(slot))
-                deployment = self._docker_manager.start(replace(
-                    options, volumes=(*options.volumes, (self._filesystem(slot), "/sandbox/queries", "rw")),
+                effective_limits = options.query_memory_limits_mib
+                if (
+                    effective_limits is not None
+                    and self._should_use_cgroup_isolation is not None
+                    and not self._should_use_cgroup_isolation()
+                ):
+                    effective_limits = None
+                launch_options = replace(
+                    options,
+                    volumes=(*options.volumes, (self._filesystem(slot), "/sandbox/queries", "rw")),
                     block_io_limits=self._io_limits(slot),
-                ))
+                    query_memory_limits_mib=effective_limits,
+                )
+                try:
+                    deployment = self._docker_manager.start(launch_options)
+                except CgroupIsolationSetupError as exc:
+                    if launch_options.query_memory_limits_mib is None or self._on_cgroup_isolation_fallback is None:
+                        raise
+                    logger.warning(
+                        "sandbox cgroup isolation setup failed; retrying in flat-cgroup fallback mode",
+                        extra={"data": {"stage": exc.stage, "error": str(exc)}},
+                    )
+                    try:
+                        self._on_cgroup_isolation_fallback(exc)
+                    except Exception:
+                        logger.warning(
+                            "cgroup isolation fallback callback failed; continuing flat-cgroup retry",
+                            exc_info=True,
+                        )
+                    deployment = self._docker_manager.start(
+                        replace(launch_options, query_memory_limits_mib=None),
+                    )
             except SandboxStartError as exc:
-                self._uncertain_creation = True
-                if exc.unremoved_deployment.identifier:
-                    with self._preparations:
-                        self._deployments[exc.unremoved_deployment.identifier] = options.container_name
+                unremoved = exc.unremoved_deployment
+                is_gate_only = not unremoved.identifier and bool(unremoved.gate_volume)
+                if not is_gate_only:
+                    self._uncertain_creation = True
+                with self._preparations:
+                    if unremoved.identifier:
+                        self._deployments[unremoved.identifier] = options.container_name
+                    if unremoved.gate_volume:
+                        self._gate_deployments[unremoved.gate_volume] = options.container_name
+                        if is_gate_only:
+                            self._uncertain_gate_volumes.add(unremoved.gate_volume)
                 raise
             except Exception:
                 self._cleanup_consumer(options.container_name)
                 raise
-            if deployment.identifier:
+            if deployment.identifier or deployment.gate_volume:
                 with self._preparations:
-                    self._deployments[deployment.identifier] = options.container_name
+                    if deployment.identifier:
+                        self._deployments[deployment.identifier] = options.container_name
+                    if deployment.gate_volume:
+                        self._gate_deployments[deployment.gate_volume] = options.container_name
             try:
                 self._request(Request(action="activate", index=slot.index))
             except Exception as exc:
@@ -430,17 +502,95 @@ class ArtifactStorageSandboxManager:
         except Exception:
             logger.exception("artifact storage cleanup failed; allocation retained", extra={"consumer": consumer})
 
+    def _record_uncertain_stop(self, deployment: SandboxDeployment) -> None:
+        recorded = False
+        if deployment.identifier:
+            self._uncertain_containers.add(deployment.identifier)
+            recorded = True
+        if deployment.gate_volume:
+            self._uncertain_gate_volumes.add(deployment.gate_volume)
+            recorded = True
+        if not recorded:
+            self._uncertain_stop = True
+
+    def _clear_uncertain_stop(self, deployment: SandboxDeployment) -> None:
+        if deployment.identifier:
+            self._uncertain_containers.discard(deployment.identifier)
+        if deployment.gate_volume:
+            self._uncertain_gate_volumes.discard(deployment.gate_volume)
+
+    def _confirm_mapped_gate_volumes_absent(self) -> None:
+        remaining_gate_volumes: list[str] = []
+        for gate_volume in sorted(self._gate_deployments):
+            if not gate_volume:
+                continue
+            try:
+                existing = self._volume(gate_volume)
+            except Exception as exc:
+                logger.warning(
+                    "retaining artifact storage for recovery because mapped gate volume absence is unconfirmed",
+                    extra={"data": {"gate_volume": gate_volume}},
+                    exc_info=True,
+                )
+                raise RuntimeError(
+                    f"gate volume {gate_volume} removal unconfirmed; storage retained for recovery"
+                ) from exc
+            if existing is not None:
+                remaining_gate_volumes.append(gate_volume)
+        if remaining_gate_volumes:
+            logger.warning(
+                "retaining artifact storage for recovery because mapped gate volumes remain",
+                extra={"data": {"gate_volumes": remaining_gate_volumes}},
+            )
+            raise RuntimeError(
+                f"gate volumes remain ({', '.join(remaining_gate_volumes)}); storage retained for recovery"
+            )
+
     def stop(self, deployment: SandboxDeployment) -> bool:
-        removed = self._docker_manager.stop(deployment)
-        if removed and deployment.identifier:
+        with self._preparations:
+            self._stopping += 1
+        removed = False
+        try:
+            removed = self._docker_manager.stop(deployment)
+        finally:
+            with self._preparations:
+                if removed:
+                    self._clear_uncertain_stop(deployment)
+                else:
+                    self._record_uncertain_stop(deployment)
+                self._stopping -= 1
+                if not self._stopping:
+                    self._preparations.notify_all()
+        if not removed:
+            logger.warning(
+                "sandbox removal unconfirmed; retaining storage uncertainty for recovery",
+                extra={
+                    "data": {
+                        "container": deployment.identifier or None,
+                        "gate_volume": deployment.gate_volume or None,
+                    }
+                },
+            )
+            return False
+        if deployment.identifier or deployment.gate_volume:
             with self._lifecycle_lock, self._preparations:
-                consumer = self._deployments.pop(deployment.identifier, deployment.identifier)
-                self._preparations.wait_for(lambda: consumer not in self._preparing)
-                for lease in tuple(self._workspace_inputs):
-                    if lease[0] == deployment.identifier:
-                        del self._workspace_inputs[lease]
-                self._cleanup_consumer(consumer)
-        return removed
+                consumer: str | None = None
+                if deployment.identifier:
+                    consumer = self._deployments.pop(deployment.identifier, None)
+                if deployment.gate_volume:
+                    gate_consumer = self._gate_deployments.pop(deployment.gate_volume, None)
+                    if consumer is None:
+                        consumer = gate_consumer
+                if consumer is None:
+                    consumer = deployment.identifier
+                if consumer:
+                    self._preparations.wait_for(lambda: consumer not in self._preparing)
+                    if deployment.identifier:
+                        for lease in tuple(self._workspace_inputs):
+                            if lease[0] == deployment.identifier:
+                                del self._workspace_inputs[lease]
+                    self._cleanup_consumer(consumer)
+        return True
 
     def finish_probe(self) -> None:
         """Clean only a helper acquired by this manager; retain uncertain resources."""
@@ -460,9 +610,26 @@ class ArtifactStorageSandboxManager:
         # Close admission before waiting for an in-flight launch. Never wait for
         # the lifecycle lock while holding the condition needed by that launch.
         with self._lifecycle_lock, self._preparations:
-            self._preparations.wait_for(lambda: not self._preparing)
-            if self._uncertain_creation:
+            self._preparations.wait_for(lambda: not self._preparing and not self._stopping)
+            if (
+                self._uncertain_creation
+                or self._uncertain_stop
+                or self._uncertain_containers
+                or self._uncertain_gate_volumes
+            ):
+                logger.warning(
+                    "retaining artifact storage for recovery due to uncertain sandbox lifecycle state",
+                    extra={
+                        "data": {
+                            "uncertain_creation": self._uncertain_creation,
+                            "uncertain_stop": self._uncertain_stop,
+                            "uncertain_containers": sorted(self._uncertain_containers),
+                            "uncertain_gate_volumes": sorted(self._uncertain_gate_volumes),
+                        }
+                    },
+                )
                 raise RuntimeError("container creation outcome uncertain; storage retained for recovery")
+            self._confirm_mapped_gate_volumes_absent()
             for slot in self._request(Request(action="list")).slots:
                 self._reclaim(slot)
             self._request(Request(action="release"))

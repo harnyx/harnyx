@@ -16,6 +16,7 @@ from uuid import UUID
 import bittensor as bt
 
 from harnyx_commons.application.session_manager import SessionManager
+from harnyx_commons.cgroup_diagnostics import CgroupProbeReport
 from harnyx_commons.clients import PLATFORM
 from harnyx_commons.endpoint_execution import (
     DELEGATION_PATH,
@@ -45,9 +46,9 @@ from harnyx_commons.miner_task_scoring import (
     EvaluationScoringConfig,
     EvaluationScoringService,
 )
-from harnyx_commons.sandbox.docker import DockerSandboxManager
+from harnyx_commons.sandbox.docker import CgroupIsolationSetupError, DockerSandboxManager
 from harnyx_commons.sandbox.manager import SandboxManager
-from harnyx_commons.sandbox.options import SandboxOptions
+from harnyx_commons.sandbox.options import DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB, SandboxOptions
 from harnyx_commons.sandbox.runtime import ContainerSecurity, build_sandbox_options, create_sandbox_manager
 from harnyx_commons.sandbox.state import DEFAULT_STATE_DIR
 from harnyx_commons.storage_diagnostics import StorageProbeReport
@@ -124,6 +125,13 @@ from harnyx_validator.infrastructure.tools.platform_client import (
 from harnyx_validator.runtime.agent_artifact import (
     create_platform_agent_resolver,
     prune_stale_platform_agents,
+)
+from harnyx_validator.runtime.cgroup_probe import (
+    CGROUP_PROBE_AGENT_PATH,
+    CGROUP_PROBE_LABELS,
+    CgroupCapabilityState,
+    CgroupProbeWorker,
+    report_runtime_cgroup_fallback,
 )
 from harnyx_validator.runtime.platform_work_worker import (
     PlatformWorkWorker,
@@ -273,6 +281,7 @@ class RuntimeContext:
     settings: Settings
     platform_hotkey: bt.Keypair
     sandbox_manager: ArtifactStorageSandboxManager
+    cgroup_capability: CgroupCapabilityState
     batch_blocking_executor: Executor
     session_manager: SessionManager
     session_registry: InMemorySessionRegistry
@@ -355,6 +364,51 @@ def create_storage_probe_worker(runtime: RuntimeContext) -> StorageProbeWorker:
     )
 
 
+def _make_cgroup_probe_reporter(
+    resolved: Settings,
+    platform_hotkey: bt.Keypair,
+    registration_metadata: ValidatorRegistrationMetadata,
+) -> Callable[[CgroupProbeReport], None]:
+    def report(result: CgroupProbeReport) -> None:
+        base = resolved.platform_api.platform_base_url
+        public_url = resolved.platform_api.validator_public_base_url
+        if not base or not public_url:
+            raise RuntimeError("platform registration configuration unavailable for cgroup report")
+        PlatformRegistrationClient(
+            platform_base_url=base, hotkey=platform_hotkey, timeout_seconds=10,
+        ).register(public_url, registration_metadata, cgroup_probe=result)
+
+    return report
+
+
+def create_cgroup_probe_worker(runtime: RuntimeContext) -> CgroupProbeWorker:
+    def create_manager() -> DockerSandboxManager:
+        return create_sandbox_manager(logger_name="harnyx_validator.cgroup_probe")
+
+    def build_options(container_name: str) -> SandboxOptions:
+        base = runtime.build_sandbox_options()
+        return replace(
+            base,
+            container_name=container_name,
+            labels=dict(CGROUP_PROBE_LABELS),
+            env={**base.env, EVALUATION_RESOURCE_POLICY_ENV: "1", "AGENT_PATH": CGROUP_PROBE_AGENT_PATH},
+            query_memory_limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
+            startup_delay_seconds=0.0,
+        )
+
+    return CgroupProbeWorker(
+        capability=runtime.cgroup_capability,
+        create_manager=create_manager,
+        build_options=build_options,
+        report=_make_cgroup_probe_reporter(
+            runtime.settings,
+            runtime.platform_hotkey,
+            runtime.registration_metadata,
+        ),
+        limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeLlmClients:
     search_client: WebSearchProviderPort | None
@@ -412,6 +466,19 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
     )
     scoring_service = _direct_scoring_service(scoring_services)
 
+    cgroup_capability = CgroupCapabilityState()
+    registration_metadata = resolve_validator_registration_metadata()
+    cgroup_probe_reporter = _make_cgroup_probe_reporter(resolved, platform_hotkey, registration_metadata)
+
+    def _on_cgroup_isolation_fallback(exc: CgroupIsolationSetupError) -> None:
+        report_runtime_cgroup_fallback(
+            capability=cgroup_capability,
+            exc=exc,
+            report=cgroup_probe_reporter,
+            limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
+            stop=cgroup_capability.stop_event,
+        )
+
     batch_config = EvaluationBatchConfig(artifact_parallelism=15, state_dir=DEFAULT_STATE_DIR)
     staging_state_dir = Path(batch_config.state_dir)
     docker_sandbox_manager = create_sandbox_manager(logger_name="harnyx_validator.sandbox")
@@ -421,6 +488,8 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
         state_dir=staging_state_dir,
         iops=resolved.artifact_iops,
         bytes_per_second=resolved.artifact_io_mib_per_second * 1024**2,
+        should_use_cgroup_isolation=lambda: cgroup_capability.enabled,
+        on_cgroup_isolation_fallback=_on_cgroup_isolation_fallback,
     )
     sandbox_manager.recover(
         sandbox_labels=dict(SANDBOX_LABELS), sandbox_name_prefix=f"{SANDBOX_CONTAINER_NAME_PREFIX}-",
@@ -478,7 +547,6 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
             return replace(original_control_provider(), endpoint_execution=endpoint_execution)
 
         control_provider = execution_control_provider
-    registration_metadata = resolve_validator_registration_metadata()
 
     batch_blocking_executor = ThreadPoolExecutor(
         max_workers=1,
@@ -519,6 +587,7 @@ def build_runtime(settings: Settings | None = None) -> RuntimeContext:
         settings=resolved,
         platform_hotkey=platform_hotkey,
         sandbox_manager=sandbox_manager,
+        cgroup_capability=cgroup_capability,
         batch_blocking_executor=batch_blocking_executor,
         session_manager=state.session_manager,
         session_registry=state.session_registry,
@@ -1330,6 +1399,7 @@ def _make_options_factory(resolved: Settings) -> Callable[[], SandboxOptions]:
             labels={_SANDBOX_CPUSET_LABEL: cpuset_cpus},
             security=ContainerSecurity(memory="1536m"),
             extra_env={EVALUATION_RESOURCE_POLICY_ENV: "1"},
+            query_memory_limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
         )
         return replace(
             base_options,

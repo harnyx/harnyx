@@ -44,6 +44,8 @@ def _capture_sandbox_options_build(monkeypatch: pytest.MonkeyPatch) -> None:
             container_name=str(kwargs["container_name"]),
             extra_args=CONTAINER_SECURITY.extra_args,
             labels=labels,
+            env=dict(kwargs.get("extra_env") or {}),
+            query_memory_limits_mib=kwargs.get("query_memory_limits_mib"),
         )
 
     monkeypatch.setattr(bootstrap_mod, "build_sandbox_options", _build_sandbox_options)
@@ -80,6 +82,10 @@ def test_sandbox_options_factory_uses_all_allowed_cpu_ids_up_to_four(
     assert _docker_argument_value(options, "--cpuset-cpus") == expected_cpuset
     assert _docker_argument_value(options, "--cpus") == "1"
     assert options.labels[_SANDBOX_CPUSET_LABEL] == expected_cpuset
+    assert options.env["SANDBOX_EVALUATION_RESOURCE_POLICY"] == "1"
+    # Evaluation options carry the intended query limits; ArtifactStorageSandboxManager
+    # applies the live cgroup capability latch under its lifecycle lock at launch time.
+    assert options.query_memory_limits_mib == (384, 384, 384)
 
 
 def _import_server_with_captured_weight_worker_kwargs(
@@ -123,6 +129,9 @@ def _import_server_with_captured_weight_worker_kwargs(
     monkeypatch.setattr(logging_mod, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(bootstrap_mod, "build_runtime", lambda settings: fake_runtime)
     monkeypatch.setattr(bootstrap_mod, "create_storage_probe_worker", lambda runtime: SimpleNamespace(
+        start=lambda: None, stop=lambda **kwargs: None,
+    ))
+    monkeypatch.setattr(bootstrap_mod, "create_cgroup_probe_worker", lambda runtime: SimpleNamespace(
         start=lambda: None, stop=lambda **kwargs: None,
     ))
     monkeypatch.setattr(weight_worker_mod, "create_weight_worker", _fake_create_weight_worker)
@@ -376,6 +385,9 @@ async def test_lifespan_stops_auth_when_later_startup_step_fails(monkeypatch: py
     monkeypatch.setattr(bootstrap_mod, "create_storage_probe_worker", lambda runtime: SimpleNamespace(
         start=lambda: None, stop=lambda **kwargs: None,
     ))
+    monkeypatch.setattr(bootstrap_mod, "create_cgroup_probe_worker", lambda runtime: SimpleNamespace(
+        start=lambda: None, stop=lambda **kwargs: None,
+    ))
     monkeypatch.setattr(
         weight_worker_mod,
         "create_weight_worker",
@@ -487,6 +499,9 @@ async def test_lifespan_closes_runtime_resources_when_auth_stop_raises(
     monkeypatch.setattr(bootstrap_mod, "create_storage_probe_worker", lambda runtime: SimpleNamespace(
         start=lambda: None, stop=lambda **kwargs: None,
     ))
+    monkeypatch.setattr(bootstrap_mod, "create_cgroup_probe_worker", lambda runtime: SimpleNamespace(
+        start=lambda: None, stop=lambda **kwargs: None,
+    ))
     monkeypatch.setattr(
         weight_worker_mod,
         "create_weight_worker",
@@ -590,3 +605,118 @@ async def test_stalled_storage_probe_does_not_delay_execution_shutdown(monkeypat
     assert not probe._thread.is_alive()
     manager.finish_probe.assert_called_once()
     send.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_stalled_cgroup_probe_does_not_delay_execution_shutdown(monkeypatch):
+    """A hung startup cgroup probe must not consume the execution workers' stop grace."""
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+
+    from harnyx_validator.infrastructure.artifact_storage import DockerCgroupInfo, DockerServerVersion
+    from harnyx_validator.runtime.cgroup_probe import CgroupCapabilityState, CgroupProbeWorker
+
+    _import_server_with_captured_weight_worker_kwargs(monkeypatch)
+    monkeypatch.setattr(
+        "harnyx_validator.runtime.cgroup_probe.read_docker_server_version",
+        lambda: DockerServerVersion(Version="28.5.2", ApiVersion="1.51"),
+    )
+    monkeypatch.setattr(
+        "harnyx_validator.runtime.cgroup_probe.read_docker_cgroup_info",
+        lambda: DockerCgroupInfo(CgroupVersion="2", CgroupDriver="systemd"),
+    )
+    module_name = "harnyx_validator.server"
+    original_module = sys.modules.pop(module_name, None)
+    try:
+        server = importlib.import_module(module_name)
+    finally:
+        sys.modules.pop(module_name, None)
+        if original_module is not None:
+            sys.modules[module_name] = original_module
+
+    entered = threading.Event()
+    release = threading.Event()
+    manager = Mock()
+
+    def blocked_cleanup(**kwargs):
+        del kwargs
+        entered.set()
+        release.wait(5)
+        return True
+
+    manager.cleanup_stale_sandbox_containers.side_effect = blocked_cleanup
+    manager.cleanup_stale_gate_volumes.return_value = True
+    manager.inspect_image_query_cgroup_mode.return_value = ("sha256:" + ("a" * 64), "v1")
+    send = Mock()
+    probe = CgroupProbeWorker(
+        capability=CgroupCapabilityState(),
+        create_manager=lambda: manager,
+        build_options=lambda name: SandboxOptions(image="image", container_name=name),
+        report=send,
+    )
+    monkeypatch.setattr(server, "_cgroup_probe_worker", probe)
+    stopped = []
+
+    async def stop_execution(**kwargs):
+        await asyncio.sleep(0)
+        assert probe._thread is not None and probe._thread.is_alive()
+        assert not release.is_set()
+        assert probe._stop.is_set()
+        stopped.append("execution")
+
+    monkeypatch.setattr(server, "_platform_work_worker", SimpleNamespace(stop=stop_execution))
+    probe.start()
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.wait_for(
+            server._stop_runtime_components(
+                platform_work_started=True,
+                weight_started=False,
+                registration_refresh_started=False,
+                auth_started=False,
+            ),
+            timeout=1,
+        )
+        assert stopped == ["execution"]
+    finally:
+        release.set()
+        assert probe._thread is not None
+        await asyncio.to_thread(probe._thread.join, 2)
+    assert not probe._thread.is_alive()
+    manager.inspect_image_query_cgroup_mode.assert_not_called()
+    manager.start.assert_not_called()
+    send.assert_not_called()
+
+
+def test_create_cgroup_probe_worker_uses_disjoint_labels_and_image_internal_agent() -> None:
+    """Cgroup probe containers must not share evaluation sandbox labels or platform_agents staging."""
+    from harnyx_validator.application.services.evaluation_batch_prep import SANDBOX_LABELS
+    from harnyx_validator.runtime.cgroup_probe import (
+        CGROUP_PROBE_AGENT_PATH,
+        CGROUP_PROBE_LABELS,
+        CgroupCapabilityState,
+    )
+
+    runtime = SimpleNamespace(
+        settings=_sandbox_settings(),
+        platform_hotkey=object(),
+        registration_metadata=object(),
+        cgroup_capability=CgroupCapabilityState(),
+        build_sandbox_options=lambda: SandboxOptions(
+            image="sandbox:test",
+            container_name="harnyx-sandbox-smoke",
+            labels={**SANDBOX_LABELS, _SANDBOX_CPUSET_LABEL: "0,1"},
+            env={"EXISTING": "1"},
+            volumes=(),
+        ),
+    )
+
+    worker = bootstrap_mod.create_cgroup_probe_worker(runtime)
+    options = worker._build_options("harnyx-cgroup-probe-12345678")
+
+    assert options.labels == CGROUP_PROBE_LABELS
+    assert not (set(options.labels) & set(SANDBOX_LABELS))
+    assert options.env["AGENT_PATH"] == CGROUP_PROBE_AGENT_PATH
+    assert options.env["SANDBOX_EVALUATION_RESOURCE_POLICY"] == "1"
+    assert options.volumes == ()

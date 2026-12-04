@@ -13,6 +13,7 @@ import bittensor as bt
 import httpx
 
 from harnyx_commons.bittensor import build_canonical_request
+from harnyx_commons.cgroup_diagnostics import CgroupProbeReport
 from harnyx_commons.storage_diagnostics import StorageProbeReport
 from harnyx_validator.application.dto.registration import ValidatorRegistrationMetadata
 
@@ -72,6 +73,7 @@ class PlatformRegistrationClient:
         metadata: ValidatorRegistrationMetadata,
         *,
         storage_probe: StorageProbeReport | None = None,
+        cgroup_probe: CgroupProbeReport | None = None,
     ) -> None:
         path = "/v1/validators/register"
         payload = {
@@ -80,6 +82,8 @@ class PlatformRegistrationClient:
         }
         if storage_probe is not None:
             payload["storage_probe"] = storage_probe.model_dump(mode="json")
+        if cgroup_probe is not None:
+            payload["cgroup_probe"] = cgroup_probe.model_dump(mode="json")
         body = json.dumps(payload, separators=(",", ":")).encode()
         headers = {
             "Authorization": self._signed_header("POST", path, body),

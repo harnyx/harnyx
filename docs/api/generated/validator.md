@@ -37,6 +37,8 @@ Body: [EndpointExecutionWork](#model-endpointexecutionwork)
 |  | `body_utf8` |  | req | `string` |
 |  | `platform_hotkey` |  | req | `string` |
 |  | `signature_hex` |  | req | `string` |
+| `input_manifest_token` |  |  | opt | `string` (nullable) |
+| `input_manifest_url` |  |  | opt | `string` (nullable) |
 | `query` |  |  | req | [EndpointExecutionWorkQuery](#model-endpointexecutionworkquery) |
 |  | `fast` |  | opt | `boolean` (default: False) |
 |  | `output_schema` |  | opt | [EndpointExecutionWorkJsonObject](#model-endpointexecutionworkjsonobject) (nullable) |
@@ -950,6 +952,8 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 |  | `body_utf8` |  | req | `string` |
 |  | `platform_hotkey` |  | req | `string` |
 |  | `signature_hex` |  | req | `string` |
+| `input_manifest_token` |  |  | opt | `string` (nullable) |
+| `input_manifest_url` |  |  | opt | `string` (nullable) |
 | `query` |  |  | req | [EndpointExecutionWorkQuery](#model-endpointexecutionworkquery) |
 |  | `fast` |  | opt | `boolean` (default: False) |
 |  | `output_schema` |  | opt | [EndpointExecutionWorkJsonObject](#model-endpointexecutionworkjsonobject) (nullable) |
@@ -964,6 +968,32 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
   "properties": {
     "delegation": {
       "$ref": "#/components/schemas/EndpointExecutionWorkEndpointDelegation"
+    },
+    "input_manifest_token": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Input Manifest Token"
+    },
+    "input_manifest_url": {
+      "anyOf": [
+        {
+          "maxLength": 2000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Input Manifest Url"
     },
     "query": {
       "$ref": "#/components/schemas/EndpointExecutionWorkQuery"

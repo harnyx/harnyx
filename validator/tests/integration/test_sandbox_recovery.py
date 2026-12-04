@@ -340,6 +340,119 @@ async def test_real_worker_oom_drains_without_losing_healthy_sibling(sandbox_lau
     assert result["mode"] == "healthy"
 
 
+async def test_real_isolated_leaf_oom_attributes_miner_error_without_draining(sandbox_launcher):
+    """Per-query cgroup leaf OOM must attribute a miner error without draining siblings or the container."""
+    from harnyx_commons.miner_task_failure_policy import SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION
+    from harnyx_commons.sandbox.client import SandboxInvokeError
+    from harnyx_commons.sandbox.options import DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB
+
+    deployment = sandbox_launcher(
+        "validator.tests.integration.sandbox.recovery_agent",
+        source=_OOM_SOURCE,
+        evaluation_policy=True,
+        query_memory_limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
+    )
+    assert (await deployment.client.resource_status()).counter_status == "ready"
+
+    async def invoke(mode):
+        return await deployment.client.invoke(
+            "probe",
+            payload={"mode": mode},
+            context=_context(20),
+            token=uuid4().hex,
+            session_id=uuid4(),
+        )
+
+    failed, healthy = await asyncio.gather(invoke("oom"), invoke("sleep"), return_exceptions=True)
+    assert isinstance(failed, SandboxInvokeError)
+    assert failed.status_code == 500
+    assert failed.detail_code == SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION
+    assert failed.detail_exception == "MemoryError"
+    assert failed.detail_error == "query memory limit exceeded"
+    assert isinstance(healthy, dict) and healthy["mode"] == "sleep"
+
+    status = await deployment.client.resource_status()
+    assert status.counter_status == "ready"
+    assert not status.draining
+    assert status.oom_kill_count == 0
+    assert status.leaf_oom_count == 1
+
+    follow_up = await invoke("healthy")
+    assert isinstance(follow_up, dict) and follow_up["mode"] == "healthy"
+
+
+async def test_real_isolated_control_oom_drains_sandbox(sandbox_launcher):
+    """A control/container OOM under leaf isolation must still fail safe and drain the sandbox."""
+    from harnyx_commons.sandbox.client import SandboxInvokeError
+    from harnyx_commons.sandbox.options import DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB
+    from harnyx_miner_sdk.sandbox_protocol import SANDBOX_OOM_AFFECTED
+
+    deployment = sandbox_launcher(
+        "validator.tests.integration.sandbox.recovery_agent",
+        source=_OOM_SOURCE,
+        evaluation_policy=True,
+        query_memory_limits_mib=DEFAULT_EVALUATION_QUERY_MEMORY_LIMITS_MIB,
+    )
+    assert deployment.gate_volume
+    assert (await deployment.client.resource_status()).counter_status == "ready"
+    active = asyncio.create_task(
+        deployment.client.invoke(
+            "probe",
+            payload={"mode": "sleep"},
+            context=_context(25),
+            token=uuid4().hex,
+            session_id=uuid4(),
+        )
+    )
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                logs = await asyncio.to_thread(
+                    subprocess.run, ["docker", "logs", deployment.identifier], capture_output=True
+                )
+                if b"OOM_PROBE_SLEEP_STARTED" in logs.stdout:
+                    break
+                await asyncio.sleep(0.05)
+        await asyncio.to_thread(
+            subprocess.run,
+            [
+                "docker",
+                "exec",
+                "--user",
+                "0",
+                deployment.identifier,
+                "python",
+                "-c",
+                "from pathlib import Path; Path('/proc/1/oom_score_adj').write_text('1000')",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        allocated = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "docker",
+                "exec",
+                deployment.identifier,
+                "python",
+                "-c",
+                "blocks=[]\nwhile True: blocks.append(bytearray(16*1024*1024))",
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        assert allocated.returncode != 0
+        outcome = (await asyncio.gather(active, return_exceptions=True))[0]
+        assert isinstance(outcome, SandboxInvokeError)
+        assert outcome.detail_code == SANDBOX_OOM_AFFECTED
+        assert (await deployment.client.resource_status()).draining
+    finally:
+        if not active.done():
+            active.cancel()
+        await asyncio.gather(active, return_exceptions=True)
+
+
 async def test_real_sigkill_without_oom_remains_infrastructure_failure(sandbox_launcher):
     """Exit137 and a broken result socket alone must never become miner OOM evidence."""
     from harnyx_commons.sandbox.client import SandboxInvokeError

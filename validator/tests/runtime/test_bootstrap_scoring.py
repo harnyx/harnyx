@@ -606,9 +606,25 @@ async def test_build_runtime_recovers_artifact_storage_before_work_admission(
 
     runtime = bootstrap.build_runtime(settings)
     try:
-        create_storage.assert_called_once_with(docker, identity, state_dir=Path(bootstrap.DEFAULT_STATE_DIR), iops=64,
-                                               bytes_per_second=8 * 1024**2)
+        from unittest.mock import ANY
+
+        create_storage.assert_called_once_with(
+            docker,
+            identity,
+            state_dir=Path(bootstrap.DEFAULT_STATE_DIR),
+            iops=64,
+            bytes_per_second=8 * 1024**2,
+            should_use_cgroup_isolation=ANY,
+            on_cgroup_isolation_fallback=ANY,
+        )
+        should_use_cgroup_isolation = create_storage.call_args.kwargs["should_use_cgroup_isolation"]
+        assert should_use_cgroup_isolation() is False
+        assert runtime.cgroup_capability.enable() is True
+        assert should_use_cgroup_isolation() is True
+        runtime.cgroup_capability.disable()
+        assert should_use_cgroup_isolation() is False
         assert runtime.sandbox_manager is manager
+        assert runtime.cgroup_capability.enabled is False
         assert (runtime.rating_competition_worker is not None) is has_platform_client
         assert status_provider.rating_worker_readiness() is False
         if has_platform_client:

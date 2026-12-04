@@ -6364,3 +6364,48 @@ async def test_workspace_cleanup_error_preserves_completed_execution(tmp_path):
     release.assert_called_once_with("sandbox", "workspace")
     assert outcome.execution_to_queue is not None
     assert not work.failed_before_start
+
+
+def test_isolated_leaf_oom_attributes_miner_unhandled_exception_without_retry_or_delivery_disqualification(
+    tmp_path: Path,
+) -> None:
+    from harnyx_commons.domain.miner_task import (
+        DELIVERY_DISQUALIFYING_VALIDATOR_PAIR_ERROR_CODES,
+        MINER_ATTRIBUTED_PAIR_ERROR_CODES,
+    )
+    from harnyx_commons.miner_task_failure_policy import SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION
+
+    runner, batch_id, artifact, task, *_ = _assigned_task_test_context(tmp_path)
+    issued = runner._issue_session(
+        batch_id=batch_id,
+        uid=artifact.uid,
+        artifact_id=artifact.artifact_id,
+        task=task,
+    )
+    exc = SandboxInvocationError(
+        "sandbox invocation failed: HTTP 500",
+        status_code=500,
+        detail_code=SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION,
+        detail_exception="MemoryError",
+        detail_error="query memory limit exceeded",
+        completed_at=runner._clock(),
+    )
+
+    decision = runner._non_timeout_failure_decision(
+        batch_id=batch_id,
+        artifact=artifact,
+        task=task,
+        session_id=issued.session.session_id,
+        exc=exc,
+        final_attempt=False,
+    )
+
+    assert decision.retry_exc is None
+    assert decision.validator_failure is None
+    assert decision.submission is not None
+    error = decision.submission.run.details.error
+    assert error is not None
+    assert error.code is MinerTaskErrorCode.MINER_UNHANDLED_EXCEPTION
+    assert error.code in MINER_ATTRIBUTED_PAIR_ERROR_CODES
+    assert error.code not in DELIVERY_DISQUALIFYING_VALIDATOR_PAIR_ERROR_CODES
+    assert error.message == "query memory limit exceeded"

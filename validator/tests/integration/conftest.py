@@ -102,7 +102,12 @@ def sandbox_launcher(request) -> Callable[[str], SandboxDeployment]:
     state_dir = Path(tempfile.mkdtemp(prefix=".harnyx-validator-int-state-", dir=workspace_root))
 
     def _start(
-        agent_module: str, *, source: bytes | None = None, evaluation_policy: bool = False, workspace: bool = True,
+        agent_module: str,
+        *,
+        source: bytes | None = None,
+        evaluation_policy: bool = False,
+        workspace: bool = True,
+        query_memory_limits_mib: tuple[int, ...] | None = None,
     ):
         module_rel_path = Path(*agent_module.split(".")).with_suffix(".py")
         module_path = _REPO_ROOT / module_rel_path
@@ -146,6 +151,7 @@ def sandbox_launcher(request) -> Callable[[str], SandboxDeployment]:
                  *(("--mount", "type=volume,destination=/sandbox/queries") if storage is None and workspace else ()),
                  ) if evaluation_policy else ()
             ),
+            query_memory_limits_mib=query_memory_limits_mib,
         )
         deployment = (storage if storage is not None and evaluation_policy else manager).start(options)
         deployments.append(deployment)
