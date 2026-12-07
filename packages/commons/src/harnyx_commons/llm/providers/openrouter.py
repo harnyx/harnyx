@@ -49,10 +49,20 @@ OPENROUTER_INTERNAL_TO_NATIVE_MODEL: Mapping[str, str] = {
     "Qwen/Qwen3.6-27B-TEE": "qwen/qwen3.6-27b",
     "google/gemma-4-31B-turbo-TEE": "google/gemma-4-31b-it",
 }
+_OPENROUTER_INTERNAL_ALIAS_BY_LOWER: Mapping[str, tuple[str, str]] = {
+    alias.lower(): (alias, native) for alias, native in OPENROUTER_INTERNAL_TO_NATIVE_MODEL.items()
+}
 OPENROUTER_INTERNAL_SUPPORTED_MODELS = tuple(OPENROUTER_INTERNAL_TO_NATIVE_MODEL)
 OPENROUTER_SUPPORTED_MODELS = tuple(
     dict.fromkeys((*OPENROUTER_NATIVE_SUPPORTED_MODELS, *OPENROUTER_INTERNAL_SUPPORTED_MODELS, "openai/gpt-6-luna"))
 )
+_GEMMA4_OPENROUTER_MODEL = "google/gemma-4-31b-it"
+# Empirically observed OpenRouter google/gemma-4-31b-it reasoning+structured-output failures:
+# - KT: 100% rtok=0 guided-JSON reasoning suppression
+# - Makora: ~18.9% fast rtok=0 reasoning dropout
+# - Crusoe: 20-42% fast rtok=0 dropout and finish=length whitespace stalls
+# - Friendli: finish=length whitespace stalls on json_schema
+_GEMMA4_STRUCTURED_REASONING_IGNORED_PROVIDERS: tuple[str, ...] = ("KT", "Crusoe", "Friendli", "Makora")
 
 
 OpenRouterChatProviderFactory = Callable[[str], tuple[OpenAiCompatibleLlmProvider, httpx.AsyncClient]]
@@ -357,23 +367,37 @@ class OpenRouterLlmProvider(LlmProviderPort):
         model = request.model.strip()
         if request.use_case == "tool_runtime_invoker":
             return await self._invoke_miner(request)
-        if model not in self._supported_models:
+        if not self._is_supported_model(model):
             raise ValueError(f"OpenRouter provider does not support model {request.model!r}")
         if model == "openai/gpt-6-luna":
             if self._responses_provider is None:
                 self._responses_provider = OpenRouterResponsesLlmProvider(api_key=self._openrouter_api_key)
+            # OpenRouterResponsesLlmProvider owns Responses request serialization and normalizes
+            # omitted/false output_tokens_details.reasoning_tokens to 0; skip chat-only zero-reasoning logging.
             response = await self._responses_provider.invoke(request)
-        else:
-            openrouter_provider = self._ensure_openrouter_provider(model=model)
-            response = await openrouter_provider.invoke(self._openrouter_request(request, model=model))
-        metadata = dict(response.metadata or {})
-        metadata["effective_provider"] = OPENROUTER_PROVIDER
-        metadata["effective_model"] = model
-        routing_evidence = _openrouter_routing_evidence(metadata.get("raw_response"))
-        cost_evidence = metadata.get("actual_cost_evidence")
-        if routing_evidence and isinstance(cost_evidence, Mapping):
-            metadata["actual_cost_evidence"] = {**cost_evidence, **routing_evidence}
-        return replace(response, metadata=metadata)
+            return _finalize_openrouter_response(response, model=model)[0]
+
+        openrouter_provider = self._ensure_openrouter_provider(model=model)
+        outbound_request = self._openrouter_request(
+            request,
+            model=model,
+            include_default_provider_ignore=True,
+        )
+        response = await openrouter_provider.invoke(outbound_request)
+        finalized, routing_evidence = _finalize_openrouter_response(response, model=model)
+        try:
+            if _is_chat_reasoning_enabled(outbound_request.extra):
+                _log_if_reasoning_zero_observed(
+                    finalized,
+                    request=request,
+                    resolved_model=_effective_outbound_model(outbound_request.model, outbound_request.extra),
+                    structured_output=_is_structured_output(request, outbound_request.extra),
+                    routing_evidence=routing_evidence,
+                )
+        except Exception:
+            # Observation logging must never discard a completed response.
+            return finalized
+        return finalized
 
     async def _invoke_miner(self, request: AbstractLlmRequest) -> LlmResponse:
         dispatched = False
@@ -483,17 +507,44 @@ class OpenRouterLlmProvider(LlmProviderPort):
         self._openrouter_client = client
         return provider
 
-    def _openrouter_request(self, request: AbstractLlmRequest, *, model: str) -> AbstractLlmRequest:
+    def _is_supported_model(self, model: str) -> bool:
+        if model in self._supported_models:
+            return True
+        base, sep, suffix = model.partition(":")
+        if sep and not suffix.strip():
+            return False
+        alias_entry = _OPENROUTER_INTERNAL_ALIAS_BY_LOWER.get(base.lower())
+        if alias_entry is None:
+            return False
+        canonical_alias, _ = alias_entry
+        return canonical_alias in self._supported_models
+
+    def _openrouter_request(
+        self,
+        request: AbstractLlmRequest,
+        *,
+        model: str,
+        include_default_provider_ignore: bool = False,
+    ) -> AbstractLlmRequest:
         extra = dict(request.extra or {})
         thinking = resolve_request_thinking(
             request_thinking=request.thinking,
             reasoning_effort=request.reasoning_effort,
         )
+        resolved_model = _resolve_openrouter_model(model)
         extra = _merge_reasoning_extra(extra, thinking)
+        if include_default_provider_ignore:
+            if "model" in extra and isinstance(extra["model"], str) and extra["model"].strip():
+                extra["model"] = _resolve_openrouter_model(extra["model"])
+            extra = _apply_default_gemma4_provider_ignore(
+                extra,
+                request=request,
+                resolved_model=resolved_model,
+            )
         return replace(
             request,
             provider=OPENROUTER_PROVIDER,
-            model=OPENROUTER_INTERNAL_TO_NATIVE_MODEL.get(model, model),
+            model=resolved_model,
             extra=extra or None,
         )
 
@@ -630,6 +681,215 @@ def _reasoning_payload(thinking: LlmThinkingConfig | None) -> dict[str, Any] | N
     if thinking.budget is not None:
         payload["max_tokens"] = thinking.budget
     return payload
+
+
+def _finalize_openrouter_response(
+    response: LlmResponse,
+    *,
+    model: str,
+) -> tuple[LlmResponse, JsonObject]:
+    metadata = dict(response.metadata or {})
+    metadata["effective_provider"] = OPENROUTER_PROVIDER
+    metadata["effective_model"] = model
+    routing_evidence = _openrouter_routing_evidence(metadata.get("raw_response"))
+    cost_evidence = metadata.get("actual_cost_evidence")
+    if routing_evidence and isinstance(cost_evidence, Mapping):
+        metadata["actual_cost_evidence"] = {**cost_evidence, **routing_evidence}
+    return replace(response, metadata=metadata), routing_evidence
+
+
+def _resolve_openrouter_model(model: str) -> str:
+    stripped = model.strip()
+    base, sep, suffix = stripped.partition(":")
+    alias_entry = _OPENROUTER_INTERNAL_ALIAS_BY_LOWER.get(base.lower())
+    if alias_entry is None:
+        return stripped
+    _, native_base = alias_entry
+    return f"{native_base}{sep}{suffix}" if sep else native_base
+
+
+def _effective_outbound_model(resolved_model: str, extra: Mapping[str, Any] | None) -> str | None:
+    if extra is not None and "model" in extra:
+        override = extra["model"]
+        if isinstance(override, str) and override.strip():
+            return _resolve_openrouter_model(override)
+        return None
+    return resolved_model
+
+
+def _is_gemma4_model(resolved_model: str | None) -> bool:
+    if resolved_model is None:
+        return False
+    return resolved_model.strip().split(":", 1)[0].lower() == _GEMMA4_OPENROUTER_MODEL
+
+
+def _is_chat_reasoning_enabled(outbound_extra: Mapping[str, Any] | None) -> bool:
+    if not outbound_extra:
+        return False
+    raw_reasoning = outbound_extra.get("reasoning")
+    if isinstance(raw_reasoning, Mapping):
+        if raw_reasoning.get("enabled") is False:
+            return False
+        effort = raw_reasoning.get("effort")
+        if isinstance(effort, str):
+            normalized_effort = effort.strip().lower()
+            if normalized_effort == "none":
+                return False
+            if normalized_effort:
+                return True
+        if raw_reasoning.get("enabled") is True:
+            return True
+        max_tokens = raw_reasoning.get("max_tokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+            return True
+
+    if outbound_extra.get("include_reasoning") is True:
+        return True
+
+    raw_effort = outbound_extra.get("reasoning_effort")
+    if isinstance(raw_effort, str):
+        normalized_raw_effort = raw_effort.strip().lower()
+        if normalized_raw_effort == "none":
+            return False
+        if normalized_raw_effort:
+            return True
+
+    return False
+
+
+def _is_structured_output(
+    request: AbstractLlmRequest,
+    extra: Mapping[str, Any] | None,
+) -> bool:
+    if extra is not None and "response_format" in extra:
+        response_format = extra.get("response_format")
+        if isinstance(response_format, Mapping):
+            rf_type = response_format.get("type")
+            return isinstance(rf_type, str) and rf_type.strip().lower() in {"json_schema", "json_object"}
+        return False
+    return request.output_mode in {"structured", "json_object"}
+
+
+def _exact_base_provider_slug(entry: str) -> str | None:
+    normalized = entry.strip().lower()
+    if not normalized or "/" in normalized:
+        return None
+    return normalized
+
+
+def _apply_default_gemma4_provider_ignore(
+    request_extra: Mapping[str, Any],
+    *,
+    request: AbstractLlmRequest,
+    resolved_model: str,
+) -> dict[str, Any]:
+    merged = dict(request_extra)
+    effective_model = _effective_outbound_model(resolved_model, merged)
+    if (
+        not _is_gemma4_model(effective_model)
+        or not _is_chat_reasoning_enabled(merged)
+        or not _is_structured_output(request, merged)
+    ):
+        return merged
+
+    raw_provider = merged.get("provider")
+    if raw_provider is not None and not isinstance(raw_provider, Mapping):
+        return merged
+
+    provider_cfg: dict[str, Any] = dict(raw_provider) if isinstance(raw_provider, Mapping) else {}
+    raw_only = provider_cfg.get("only")
+    if isinstance(raw_only, Sequence) and not isinstance(raw_only, (str, bytes)) and len(raw_only) > 0:
+        return merged
+
+    raw_ignore = provider_cfg.get("ignore")
+    if raw_ignore is not None and (isinstance(raw_ignore, (str, bytes)) or not isinstance(raw_ignore, Sequence)):
+        return merged
+
+    merged_ignore: list[Any] = list(raw_ignore) if raw_ignore is not None else []
+    seen_base_slugs = {
+        slug
+        for item in merged_ignore
+        if isinstance(item, str) and (slug := _exact_base_provider_slug(item)) is not None
+    }
+    for default_provider in _GEMMA4_STRUCTURED_REASONING_IGNORED_PROVIDERS:
+        slug = default_provider.lower()
+        if slug not in seen_base_slugs:
+            seen_base_slugs.add(slug)
+            merged_ignore.append(default_provider)
+
+    provider_cfg["ignore"] = merged_ignore
+    merged["provider"] = provider_cfg
+    return merged
+
+
+def _has_reasoning_text(response: LlmResponse) -> bool:
+    for choice in response.choices:
+        message = choice.message
+        if isinstance(message.reasoning, str) and message.reasoning.strip():
+            return True
+        for detail in message.reasoning_details or ():
+            if not isinstance(detail, Mapping):
+                continue
+            if detail.get("type") == "reasoning.encrypted":
+                continue
+            for key in ("text", "summary"):
+                value = detail.get(key)
+                if isinstance(value, str) and value.strip():
+                    return True
+    return False
+
+
+def _extract_upstream_provider(
+    response: LlmResponse,
+    *,
+    routing_evidence: Mapping[str, object],
+) -> str | None:
+    metadata = response.metadata or {}
+    candidates: list[object] = [
+        routing_evidence.get("upstream_provider"),
+        metadata.get("provider"),
+    ]
+    raw_response = metadata.get("raw_response")
+    if isinstance(raw_response, Mapping):
+        candidates.append(cast(Mapping[str, object], raw_response).get("provider"))
+    cost_evidence = metadata.get("actual_cost_evidence")
+    if isinstance(cost_evidence, Mapping):
+        candidates.append(cast(Mapping[str, object], cost_evidence).get("upstream_provider"))
+    for candidate in candidates:
+        if isinstance(candidate, str) and (normalized := candidate.strip()):
+            return normalized
+    return None
+
+
+def _log_if_reasoning_zero_observed(
+    response: LlmResponse,
+    *,
+    request: AbstractLlmRequest,
+    resolved_model: str | None,
+    structured_output: bool,
+    routing_evidence: Mapping[str, object],
+) -> None:
+    usage = response.usage
+    reasoning_tokens = usage.reasoning_tokens if usage is not None else None
+    if isinstance(reasoning_tokens, bool) or not isinstance(reasoning_tokens, int) or reasoning_tokens != 0:
+        return
+    if _has_reasoning_text(response):
+        return
+    logger.warning(
+        "openrouter.reasoning_zero_observed",
+        extra={
+            "data": {
+                "model": resolved_model,
+                "upstream_provider": _extract_upstream_provider(response, routing_evidence=routing_evidence),
+                "use_case": request.use_case,
+                "output_mode": request.output_mode,
+                "structured_output": structured_output,
+                "reasoning_tokens": 0,
+                "completion_tokens": usage.completion_tokens if usage is not None else None,
+                "prompt_tokens": usage.prompt_tokens if usage is not None else None,
+            }
+        },
+    )
 
 
 __all__ = [
