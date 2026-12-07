@@ -257,6 +257,7 @@ async def test_request_miner_task_work_posts_active_attempts_and_parses_assignme
                 "validator_session_id": str(session_id),
             }
         ],
+        "worker_instance_id": str(client.work_owner_instance_id),
     }
     assert seen_timeout == {
         "connect": 10.0,
@@ -273,6 +274,78 @@ async def test_request_miner_task_work_posts_active_attempts_and_parses_assignme
 
 
 @pytest.mark.anyio("asyncio")
+async def test_request_miner_task_work_adopts_owner_generation_once_and_propagates_it() -> None:
+    keypair = _keypair()
+    seen_bodies: list[dict[str, object]] = []
+    responses = [
+        {"server_time": "2026-12-04T00:00:00+00:00", "owner_generation": 2, "tasks": []},
+        {"server_time": "2026-12-04T00:00:10+00:00", "owner_generation": 3, "tasks": []},
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        _assert_signed(request, keypair)
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(status_code=200, json=responses.pop(0))
+
+    client = HttpPlatformClient(
+        base_url="https://mock.local",
+        hotkey=keypair,
+        transport=httpx.MockTransport(handler),
+    )
+
+    await client.request_miner_task_work(target_concurrency=2, max_active_artifacts=1, active_attempts=())
+    assert client.work_owner_generation == 2
+    assert "owner_generation" not in seen_bodies[0]
+    assert seen_bodies[0]["worker_instance_id"] == str(client.work_owner_instance_id)
+
+    # Subsequent poll sends adopted generation 2 and does NOT hijack generation 3 if fenced.
+    await client.request_miner_task_work(target_concurrency=2, max_active_artifacts=1, active_attempts=())
+    assert seen_bodies[1]["owner_generation"] == 2
+    assert client.work_owner_generation == 2
+
+
+async def test_request_miner_task_work_defers_boot_registration_when_register_owner_is_false() -> None:
+    keypair = _keypair()
+    seen_bodies: list[dict[str, object]] = []
+    responses = [
+        {"server_time": "2026-12-04T00:00:00+00:00", "owner_generation": 1, "tasks": []},
+        {"server_time": "2026-12-04T00:00:10+00:00", "owner_generation": 2, "tasks": []},
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        _assert_signed(request, keypair)
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(status_code=200, json=responses.pop(0))
+
+    client = HttpPlatformClient(
+        base_url="https://mock.local",
+        hotkey=keypair,
+        transport=httpx.MockTransport(handler),
+    )
+
+    # Heartbeat during startup disk recovery omits worker_instance_id and does NOT adopt generation 1.
+    await client.request_miner_task_work(
+        target_concurrency=1,
+        max_active_artifacts=1,
+        active_attempts=(),
+        register_owner=False,
+    )
+    assert "worker_instance_id" not in seen_bodies[0]
+    assert "owner_generation" not in seen_bodies[0]
+    assert client.work_owner_generation is None
+
+    # Once recovery finishes, register_owner=True registers worker_instance_id and adopts generation 2.
+    await client.request_miner_task_work(
+        target_concurrency=2,
+        max_active_artifacts=1,
+        active_attempts=(),
+        register_owner=True,
+    )
+    assert seen_bodies[1]["worker_instance_id"] == str(client.work_owner_instance_id)
+    assert "owner_generation" not in seen_bodies[1]
+    assert client.work_owner_generation == 2
+
+
 async def test_request_miner_task_work_cancels_http_request() -> None:
     keypair = _keypair()
     request_started = asyncio.Event()

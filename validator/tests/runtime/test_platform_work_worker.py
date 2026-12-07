@@ -2819,3 +2819,85 @@ async def test_platform_work_worker_stop_collects_scoring_and_artifact_results_f
     assert platform.submitted_results == [scoring_result]
     assert recorder.acknowledged == [execution, scoring_result]
 
+
+@pytest.mark.anyio
+async def test_platform_work_worker_defers_owner_registration_during_recovery_heartbeat() -> None:
+    execution = _platform_execution(batch_id=uuid4(), artifact=_artifact(uid=11), task=_task("recovery-heartbeat"))
+    register_owner_flags: list[bool] = []
+    fail_first_submit = True
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.acknowledged: list[object] = []
+
+        def persist_pending(self, item: object) -> None:
+            _ = item
+
+        def acknowledge_pending(self, item: object) -> None:
+            self.acknowledged.append(item)
+
+        def pending_submissions(self):
+            return iter((execution,))
+
+    class _Platform:
+        async def request_miner_task_work(self, **kwargs: object) -> tuple[MinerTaskWorkAssignment, ...]:
+            register_owner_flags.append(bool(kwargs.get("register_owner", True)))
+            return ()
+
+        def submit_miner_task_work_executions(
+            self,
+            executions: tuple[PlatformOwnedTaskExecution, ...],
+        ) -> tuple[PlatformTaskResultAcknowledgement, ...]:
+            nonlocal fail_first_submit
+            if fail_first_submit:
+                fail_first_submit = False
+                raise RuntimeError("transient platform submit failure")
+            return tuple(
+                PlatformTaskResultAcknowledgement(
+                    batch_id=item.batch_id,
+                    artifact_id=item.artifact_id,
+                    task_id=item.task_id,
+                    attempt_number=item.attempt_number,
+                    outcome="accepted",
+                    canonical=True,
+                )
+                for item in executions
+            )
+
+        def submit_miner_task_work_results(
+            self, _results: tuple[PlatformOwnedTaskResult, ...]
+        ) -> tuple[PlatformTaskResultAcknowledgement, ...]:
+            return ()
+
+    async def execute_artifact(*_args: object) -> None:
+        return None
+
+    now = [0.0]
+    worker = PlatformWorkWorker(
+        platform=_Platform(),  # type: ignore[arg-type]
+        execute_artifact_assignments=execute_artifact,
+        target_concurrency=1,
+        max_active_artifacts=1,
+        poll_interval_seconds=0.05,
+        monotonic_clock=lambda: now[0],
+        submission_store=_Recorder(),
+    )
+
+    # First run_once loads the persisted execution and fails transiently on submit.
+    await worker.run_once()
+    assert worker._initial_recovery_complete is False
+
+    # A heartbeat sent while startup recovery is still pending MUST defer owner registration.
+    attempts = tuple(a for a in worker._active_attempts() if a.validator_session_id is not None)
+    assert len(attempts) == 1
+    await worker._request_platform_work(attempts, target_concurrency=1)
+    assert register_owner_flags == [False]
+
+    # Second run_once flushes the recovered execution, completes recovery, and registers owner on work poll.
+    await worker.run_once()
+    assert worker._initial_recovery_complete is True
+    assert worker._work_request_task is not None
+    await worker._work_request_task
+    assert register_owner_flags == [False, True]
+
+

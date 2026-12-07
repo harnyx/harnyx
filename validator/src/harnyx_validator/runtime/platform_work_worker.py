@@ -406,6 +406,7 @@ class PlatformWorkWorker:
         self._submission_store = submission_store
         self._recovery: Iterator[PlatformOwnedTaskExecution | PlatformOwnedTaskResult] | None = None
         self._recovery_done = submission_store is None
+        self._initial_recovery_complete = submission_store is None
         self._recovery_error: Exception | None = None
         self._durability_failed = False
         self._execute_artifact_assignments = execute_artifact_assignments
@@ -585,6 +586,7 @@ class PlatformWorkWorker:
                 return
         if not self._recovery_done:
             return
+        self._initial_recovery_complete = True
         if self._durability_failed:
             # Successfully acknowledged live output can resume work; pending output must stay recoverable.
             if self._pending_executions or self._results_pending_submission:
@@ -623,6 +625,13 @@ class PlatformWorkWorker:
             # Bound a stalled read while local work needs contact. Idle intake keeps its normal timeout.
             timeout = _ATTEMPT_CONTACT_INTERVAL_SECONDS if active_attempts or self._local_inflight_count() else None
             async with asyncio.timeout(timeout):
+                if not self._initial_recovery_complete:
+                    return await self._platform.request_miner_task_work(
+                        target_concurrency=target_concurrency,
+                        max_active_artifacts=self._max_active_artifacts,
+                        active_attempts=active_attempts,
+                        register_owner=False,
+                    )
                 return await self._platform.request_miner_task_work(
                     target_concurrency=target_concurrency,
                     max_active_artifacts=self._max_active_artifacts,

@@ -1051,6 +1051,7 @@ Body: [MinerTaskWorkExecutionsRequest](#model-minertaskworkexecutionsrequest)
 |  |  | `total_prompt_tokens` | req | `integer` |
 |  |  | `total_tokens` | req | `integer` |
 |  | `validator_session_id` |  | req | `string` (format: uuid) |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 
 **Responses**
 `200` Successful Response
@@ -1136,6 +1137,7 @@ Body: [MinerTaskWorkResultsRequest](#model-minertaskworkresultsrequest)
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 | `results` |  |  | opt | array[[MinerTaskWorkResultEnvelope](#model-minertaskworkresultenvelope)] (default: []) |
 |  | `artifact_id` |  | req | `string` (format: uuid) |
 |  | `attempt_number` |  | req | `integer` |
@@ -1331,7 +1333,9 @@ Body: [MinerTaskWorkTasksRequest](#model-minertaskworktasksrequest)
 |  | `task_id` |  | req | `string` (format: uuid) |
 |  | `validator_session_id` |  | opt | `string` (format: uuid; nullable) |
 | `max_active_artifacts` |  |  | req | `integer` |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 | `target_concurrency` |  |  | req | `integer` |
+| `worker_instance_id` |  |  | opt | `string` (format: uuid; nullable) |
 
 **Responses**
 `200` Successful Response
@@ -1340,6 +1344,7 @@ Body: [MinerTaskWorkTasksResponse](#model-minertaskworktasksresponse)
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
+| `owner_generation` |  |  | opt | `integer` (default: 0) |
 | `server_time` |  |  | req | `string` (format: date-time) |
 | `tasks` |  |  | opt | array[[MinerTaskWorkAssignmentPayload](#model-minertaskworkassignmentpayload)] (default: []) |
 |  | `artifact` |  | req | [MinerTaskWorkArtifactPayload](#model-minertaskworkartifactpayload) |
@@ -7438,6 +7443,7 @@ Body: [StatusResponse](#model-statusresponse)
 |  |  | `total_prompt_tokens` | req | `integer` |
 |  |  | `total_tokens` | req | `integer` |
 |  | `validator_session_id` |  | req | `string` (format: uuid) |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 
 <details>
 <summary>JSON schema</summary>
@@ -7453,6 +7459,18 @@ Body: [StatusResponse](#model-statusresponse)
       },
       "title": "Executions",
       "type": "array"
+    },
+    "owner_generation": {
+      "anyOf": [
+        {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Owner Generation"
     }
   },
   "title": "MinerTaskWorkExecutionsRequest",
@@ -7740,6 +7758,7 @@ Body: [StatusResponse](#model-statusresponse)
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 | `results` |  |  | opt | array[[MinerTaskWorkResultEnvelope](#model-minertaskworkresultenvelope)] (default: []) |
 |  | `artifact_id` |  | req | `string` (format: uuid) |
 |  | `attempt_number` |  | req | `integer` |
@@ -7780,6 +7799,18 @@ Body: [StatusResponse](#model-statusresponse)
 {
   "additionalProperties": false,
   "properties": {
+    "owner_generation": {
+      "anyOf": [
+        {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Owner Generation"
+    },
     "results": {
       "default": [],
       "items": {
@@ -8208,7 +8239,9 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `task_id` |  | req | `string` (format: uuid) |
 |  | `validator_session_id` |  | opt | `string` (format: uuid; nullable) |
 | `max_active_artifacts` |  |  | req | `integer` |
+| `owner_generation` |  |  | opt | `integer` (nullable) |
 | `target_concurrency` |  |  | req | `integer` |
+| `worker_instance_id` |  |  | opt | `string` (format: uuid; nullable) |
 
 <details>
 <summary>JSON schema</summary>
@@ -8231,11 +8264,35 @@ Body: [StatusResponse](#model-statusresponse)
       "title": "Max Active Artifacts",
       "type": "integer"
     },
+    "owner_generation": {
+      "anyOf": [
+        {
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Owner Generation"
+    },
     "target_concurrency": {
       "maximum": 256.0,
       "minimum": 1.0,
       "title": "Target Concurrency",
       "type": "integer"
+    },
+    "worker_instance_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Worker Instance Id"
     }
   },
   "required": [
@@ -8254,6 +8311,7 @@ Body: [StatusResponse](#model-statusresponse)
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
+| `owner_generation` |  |  | opt | `integer` (default: 0) |
 | `server_time` |  |  | req | `string` (format: date-time) |
 | `tasks` |  |  | opt | array[[MinerTaskWorkAssignmentPayload](#model-minertaskworkassignmentpayload)] (default: []) |
 |  | `artifact` |  | req | [MinerTaskWorkArtifactPayload](#model-minertaskworkartifactpayload) |
@@ -8280,6 +8338,12 @@ Body: [StatusResponse](#model-statusresponse)
 {
   "additionalProperties": false,
   "properties": {
+    "owner_generation": {
+      "default": 0,
+      "minimum": 0.0,
+      "title": "Owner Generation",
+      "type": "integer"
+    },
     "server_time": {
       "format": "date-time",
       "title": "Server Time",

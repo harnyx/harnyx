@@ -69,6 +69,7 @@ class PlatformPort(EndpointPlatformPort, Protocol):
         target_concurrency: int,
         max_active_artifacts: int,
         active_attempts: Sequence[PlatformTaskAttemptIdentity],
+        register_owner: bool = True,
     ) -> tuple[MinerTaskWorkAssignment, ...]:
         """Return platform-assigned attempts for current task and artifact capacity."""
         ...

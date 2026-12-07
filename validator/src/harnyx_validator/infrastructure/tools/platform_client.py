@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import bittensor as bt
 import httpx
@@ -166,6 +166,8 @@ class HttpPlatformClient(PlatformPort):
     hotkey: bt.Keypair
     timeout_seconds: float = 10.0
     transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None
+    work_owner_instance_id: UUID = field(default_factory=uuid4)
+    work_owner_generation: int | None = None
 
     def __post_init__(self) -> None:
         if not self.base_url:
@@ -367,6 +369,7 @@ class HttpPlatformClient(PlatformPort):
         target_concurrency: int,
         max_active_artifacts: int,
         active_attempts: Sequence[PlatformTaskAttemptIdentity],
+        register_owner: bool = True,
     ) -> tuple[MinerTaskWorkAssignment, ...]:
         path = "/v2/miner-task-work/tasks"
         timeout = httpx.Timeout(
@@ -375,24 +378,29 @@ class HttpPlatformClient(PlatformPort):
             write=self.timeout_seconds,
             pool=self.timeout_seconds,
         )
+        body: dict[str, Any] = {
+            "target_concurrency": target_concurrency,
+            "max_active_artifacts": max_active_artifacts,
+            "active_attempts": [
+                {
+                    "batch_id": str(attempt.batch_id),
+                    "artifact_id": str(attempt.artifact_id),
+                    "task_id": str(attempt.task_id),
+                    "attempt_number": attempt.attempt_number,
+                    "validator_session_id": (
+                        None if attempt.validator_session_id is None else str(attempt.validator_session_id)
+                    ),
+                }
+                for attempt in active_attempts
+            ],
+        }
+        if register_owner or self.work_owner_generation is not None:
+            body["worker_instance_id"] = str(self.work_owner_instance_id)
+        if self.work_owner_generation is not None:
+            body["owner_generation"] = self.work_owner_generation
         response = await self._post_json_async(
             path,
-            {
-                "target_concurrency": target_concurrency,
-                "max_active_artifacts": max_active_artifacts,
-                "active_attempts": [
-                    {
-                        "batch_id": str(attempt.batch_id),
-                        "artifact_id": str(attempt.artifact_id),
-                        "task_id": str(attempt.task_id),
-                        "attempt_number": attempt.attempt_number,
-                        "validator_session_id": (
-                            None if attempt.validator_session_id is None else str(attempt.validator_session_id)
-                        ),
-                    }
-                    for attempt in active_attempts
-                ],
-            },
+            body,
             timeout=timeout,
         )
         if response.status_code != httpx.codes.OK:
@@ -403,6 +411,15 @@ class HttpPlatformClient(PlatformPort):
         payload = response.json()
         if not isinstance(payload, dict):
             raise PlatformClientError(status_code=response.status_code, message="platform work response is invalid")
+        response_generation = payload.get("owner_generation")
+        if (
+            register_owner
+            and self.work_owner_generation is None
+            and isinstance(response_generation, int)
+            and not isinstance(response_generation, bool)
+            and response_generation > 0
+        ):
+            self.work_owner_generation = response_generation
         tasks = payload.get("tasks", ())
         if not isinstance(tasks, list):
             raise PlatformClientError(status_code=response.status_code, message="platform work tasks are invalid")
@@ -482,11 +499,14 @@ class HttpPlatformClient(PlatformPort):
         results: Sequence[PlatformOwnedTaskResult],
     ) -> tuple[PlatformTaskResultAcknowledgement, ...]:
         path = "/v2/miner-task-work/results"
+        body: dict[str, Any] = {
+            "results": [_platform_task_result_payload(result) for result in results],
+        }
+        if self.work_owner_generation is not None:
+            body["owner_generation"] = self.work_owner_generation
         response = self._post_json(
             path,
-            {
-                "results": [_platform_task_result_payload(result) for result in results],
-            },
+            body,
             timeout=_PLATFORM_WORK_RESULT_TIMEOUT_SECONDS,
         )
         if response.status_code != httpx.codes.OK:
@@ -507,11 +527,14 @@ class HttpPlatformClient(PlatformPort):
         executions: Sequence[PlatformOwnedTaskExecution],
     ) -> tuple[PlatformTaskResultAcknowledgement, ...]:
         path = "/v2/miner-task-work/executions"
+        body: dict[str, Any] = {
+            "executions": [_platform_task_execution_payload(execution) for execution in executions],
+        }
+        if self.work_owner_generation is not None:
+            body["owner_generation"] = self.work_owner_generation
         response = self._post_json(
             path,
-            {
-                "executions": [_platform_task_execution_payload(execution) for execution in executions],
-            },
+            body,
             timeout=_PLATFORM_WORK_RESULT_TIMEOUT_SECONDS,
         )
         if response.status_code != httpx.codes.OK:
