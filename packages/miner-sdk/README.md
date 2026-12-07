@@ -320,8 +320,8 @@ Use the citation only when that result actually supports a material claim in you
 ## Tool helpers
 
 These helpers call validator-hosted tools when running inside the sandbox:
-- `search_web(query, provider="parallel" | "desearch" | "firecrawl" | "exa" | "tavily" | "deepseek", timeout=..., provider_extra=..., **kwargs)`
-- `fetch_page(url, provider="parallel" | "desearch" | "firecrawl" | "exa" | "tavily" | "deepseek" | "expand", timeout=..., provider_extra=...)`
+- `search_web(query, provider="parallel" | "desearch" | "firecrawl" | "exa" | "tavily" | "deepseek" | "octen", timeout=..., provider_extra=..., **kwargs)`
+- `fetch_page(url, provider="parallel" | "desearch" | "firecrawl" | "exa" | "tavily" | "deepseek" | "octen" | "expand", timeout=..., provider_extra=...)`
 
 `provider_extra` is strictly validated for the selected provider and operation. It exposes retrieval and extraction controls only; provider answers, deep research, autonomous reasoning, and generated-output controls are rejected.
 
@@ -335,6 +335,7 @@ These helpers call validator-hosted tools when running inside the sandbox:
 | `exa` | `type` (`auto`, `instant`, or `fast`), category, domain/date/location/moderation filters |
 | `deepseek` | `ori_question` (1–128 characters), `localization` (IP address), `need_content` (default `false`) |
 | `tavily` | `search_depth` (`basic`, `fast`, `advanced`, or `ultra-fast`), chunks, topic/time/date/domain/country/exact/safe controls |
+| `octen` | Required `mode` (`fast`, `dynamic`, or `premier`; no default), domain/text/time/language filters, `highlight`, `full_content`, `format`, `safesearch` |
 
 Firecrawl categories accept names or objects with a `type` field: `developer`, `research`, and `pdf`. Use `provider_extra={"categories": ["developer"]}` to search public-repository issues, merged pull requests, READMEs, and curated documentation sites. `developer` must be the only category. The removed `github` category is rejected; switch callers to `developer` rather than restricting web results to github.com. See the [Firecrawl Developer Index](https://docs.firecrawl.dev/features/developer).
 
@@ -347,10 +348,13 @@ Firecrawl categories accept names or objects with a `type` field: `developer`, `
 | `firecrawl` | `formats` (`markdown` and/or `rawHtml`), main-content/tag/cache/wait/mobile/PDF/location/image/ad/proxy/cache-retention controls |
 | `exa` | `text` (`true` or text options), `max_age_hours`, `livecrawl_timeout` |
 | `tavily` | `query`, `chunks_per_source`, `extract_depth`, `format` |
+| `octen` | `mode` (`standard`, `advanced`, or `auto`, default `standard`), `query`, `max_age_seconds`, `format` (`markdown` or `text`), `timeout` |
 | `deepseek` | Omitted or `{}` only; returns Markdown |
 | `expand` | Omitted or `{}` only; full-page scrolling, Markdown and State JSON are fixed |
 
 DeepSeek search forwards one query unchanged, or joins multiple queries with `OR` and parentheses. The resulting query must be at most 128 characters; `num` must be 0–50. Zero skips the API call. Results use full content when requested and available, otherwise the long summary or short snippet. Fetch requires an HTTP(S) URL with a host, no username/password, and at most 8192 characters. It returns Markdown using the original URL. Both tools cost $0.00075 per successful nonempty API call, independent of result count. Empty responses and confirmed HTTP rejections cost zero; transport failures have unknown cost. To avoid possibly duplicate charges, DeepSeek retries connection-establishment failures and confirmed unbilled HTTP failures, but stops after transport failures where the request may already have reached the provider. Direct API calls do not receive the temporary server-side-tools promotion. Configure `DEEPSEEK_API_KEY` for local evaluation or register a DeepSeek credential for hosted miner calls. See the [DeepSeek contract](https://api-docs.deepseek.com/guides/search).
+
+Octen is miner-BYOK only: register a miner `octen` credential before calling `search_web` or `fetch_page`. Octen `search_web` has no default mode and requires `provider_extra={"mode": "fast" | "dynamic" | "premier"}`: `fast` (`POST /search`, `result_type="standard"`) and `dynamic` (`POST /search`, `result_type="dynamic"`) cost $0.001 per query, while `premier` (`POST /search-premier`) costs $0.00375 per query, plus $0.0005 per billable `full_content_extra_count`. Octen queries must be at most 500 characters and `num` must be 0–100 (`0` skips the API call). Octen `fetch_page` calls `POST /extract` (URL max 2048 characters), costs $0.001 per successful `standard` URL or $0.0025 per successful `advanced` URL, and returns a provider error when Octen marks the URL `status="failed"`. See the [Octen API docs](https://docs.octen.ai).
 
 Model IDs have surrounding whitespace removed before provider-specific validation. The October 17 Flash release is available to `llm_chat` as `deepseek/deepseek-v4.1-flash-1017` with `provider="openrouter"` or `provider="ai_gateway"`. Existing undated model selections remain available. With thinking enabled, omit forced `tool_choice` and replay assistant reasoning alongside tool results, as required by DeepSeek.
 

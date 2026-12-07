@@ -138,7 +138,7 @@ class OpenAiCompatibleEndpointConfig(BaseModel):
 
 _OPENAI_COMPATIBLE_ENDPOINTS_ADAPTER = TypeAdapter(list[OpenAiCompatibleEndpointConfig])
 
-SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek"]
+SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen"]
 SEARCH_PROVIDER_NAMES: tuple[SearchProviderName, ...] = (
     "desearch",
     "parallel",
@@ -146,6 +146,7 @@ SEARCH_PROVIDER_NAMES: tuple[SearchProviderName, ...] = (
     "exa",
     "tavily",
     "deepseek",
+    "octen",
 )
 AiSearchProviderName = Literal["desearch", "parallel"]
 FETCH_PROVIDER_NAMES: tuple[FetchProviderName, ...] = (*SEARCH_PROVIDER_NAMES, "expand")

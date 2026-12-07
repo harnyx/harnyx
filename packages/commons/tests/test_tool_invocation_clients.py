@@ -333,3 +333,35 @@ def test_explicit_fetch_key_and_limits_are_isolated_from_operator_settings(monke
     assert captured[0]["max_response_bytes"] == 1234
     assert captured[0]["include_payloads_in_logs"] is False
     assert captured[0]["timeout"] >= 12
+
+
+def test_octen_is_miner_byok_only_and_isolated_from_operator_settings(monkeypatch):
+    registry = invocation_clients.CachedWebSearchProviderRegistry(llm_settings=LlmSettings())
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as web_exc:
+        registry.resolve_web("octen")
+    assert web_exc.value.provider == "octen"
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as fetch_exc:
+        registry.resolve_fetch("octen")
+    assert fetch_exc.value.provider == "octen"
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as build_exc:
+        invocation_clients.build_web_search_provider_for_name(LlmSettings(), "octen")
+    assert build_exc.value.provider == "octen"
+
+    captured = []
+    monkeypatch.setattr(invocation_clients, "OctenClient", lambda **kwargs: captured.append(kwargs) or object())
+    invocation_clients.build_miner_paid_web_search_provider(
+        provider="octen", api_key="miner-octen-key", llm_settings=LlmSettings(),
+        timeout=15, max_response_bytes=4096, include_payloads_in_logs=False,
+    )
+    invocation_clients.build_miner_paid_fetch_page_provider(
+        provider="octen", api_key="miner-octen-key", llm_settings=LlmSettings(),
+        timeout=20, max_response_bytes=8192, include_payloads_in_logs=False,
+    )
+    assert len(captured) == 2
+    assert captured[0]["base_url"] == "https://api.octen.ai"
+    assert captured[0]["api_key"] == "miner-octen-key"
+    assert captured[0]["max_concurrent"] is None
+    assert captured[0]["max_response_bytes"] == 4096
+    assert captured[0]["include_payloads_in_logs"] is False
+    assert captured[1]["base_url"] == "https://api.octen.ai"
+    assert captured[1]["max_response_bytes"] == 8192

@@ -19,12 +19,13 @@ from pydantic import (
 
 from harnyx_miner_sdk.tools.search_provider_extra import (
     FetchPageProviderExtra,
+    OctenSearchExtra,
     SearchWebProviderExtra,
     validate_search_provider_extra,
 )
 from harnyx_miner_sdk.tools.types import ToolInvocationTimeout
 
-SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek"]
+SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen"]
 FetchProviderName = Literal[SearchProviderName, "expand"]
 AiSearchProviderName = Literal["desearch", "parallel"]
 _DEEPSEEK_FETCH_URL = TypeAdapter(Annotated[AnyHttpUrl, UrlConstraints(max_length=8192)])
@@ -83,6 +84,18 @@ class SearchWebSearchRequest(BaseModel):
             query = " OR ".join(f"({term})" for term in self.search_queries)
             if len(query) > 500:
                 raise ValueError("Firecrawl search query must not exceed 500 characters")
+        if self.provider == "octen":
+            if not isinstance(self.provider_extra, OctenSearchExtra):
+                raise ValueError(
+                    "Octen search requires provider_extra with an explicit mode ('fast', 'dynamic', or 'premier')"
+                )
+            query = self.search_queries[0] if len(self.search_queries) == 1 else " OR ".join(
+                f"({term})" for term in self.search_queries
+            )
+            if len(query) > 500:
+                raise ValueError("Octen search query must not exceed 500 characters")
+            if self.num is not None and self.num > 100:
+                raise ValueError("Octen search num must not exceed 100")
         return self
 
     def to_query_params(self) -> dict[str, Any]:
@@ -275,6 +288,8 @@ class FetchPageRequest(BaseModel):
                 raise ValueError(
                     "DeepSeek Fetch requires an HTTP(S) URL with a host, no credentials, and at most 8192 characters"
                 )
+        if self.provider == "octen" and len(self.url) > 2048:
+            raise ValueError("Octen fetch URL must not exceed 2048 characters")
         return self
 
     @model_validator(mode="before")

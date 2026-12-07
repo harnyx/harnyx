@@ -48,6 +48,12 @@ class ExpandDefaults:
 
 
 @dataclass(frozen=True, slots=True)
+class OctenDefaults:
+    base_url: str = "https://api.octen.ai"
+    timeout_seconds: float = 60.0
+
+
+@dataclass(frozen=True, slots=True)
 class ChutesDefaults:
     base_url: str = "https://llm.chutes.ai"
     timeout_seconds: float = 300.0
@@ -66,6 +72,7 @@ EXA = ExaDefaults()
 TAVILY = TavilyDefaults()
 DEEPSEEK = DeepSeekDefaults()
 EXPAND = ExpandDefaults()
+OCTEN = OctenDefaults()
 CHUTES = ChutesDefaults()
 PLATFORM = PlatformDefaults()
 
@@ -78,6 +85,8 @@ __all__ = [
     "EXA",
     "EXPAND",
     "ExpandDefaults",
+    "OCTEN",
+    "OctenDefaults",
     "PARALLEL",
     "TAVILY",
     "PLATFORM",

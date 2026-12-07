@@ -2009,9 +2009,10 @@ async def test_decision_proxy_unrecognized_error_keeps_typed_http_failure(body) 
 
 
 @pytest.mark.anyio("asyncio")
+@pytest.mark.parametrize("provider", ["deepseek", "octen"])
 @pytest.mark.parametrize("tool", ["search_web", "fetch_page"])
 @pytest.mark.parametrize("cost", [0.0, 0.01, -1.0, "0", True])
-async def test_deepseek_proxy_rejection_preserves_strict_zero_cost(tool, cost):
+async def test_deepseek_proxy_rejection_preserves_strict_zero_cost(provider, tool, cost):
     from pydantic import ValidationError
 
     client = AsyncPlatformToolProxyPlatformClient(
@@ -2023,7 +2024,7 @@ async def test_deepseek_proxy_rejection_preserves_strict_zero_cost(tool, cost):
                 json={
                     "error_code": "provider_failed",
                     "message": "rejected",
-                    "billing": {"actual_cost_usd": cost, "actual_cost_provider": "deepseek"},
+                    "billing": {"actual_cost_usd": cost, "actual_cost_provider": provider},
                 },
             )
         ),
@@ -2041,12 +2042,12 @@ async def test_deepseek_proxy_rejection_preserves_strict_zero_cost(tool, cost):
                 receipt_id=str(uuid4()),
                 tool=tool,
                 args=(),
-                kwargs={"provider": "deepseek"},
+                kwargs={"provider": provider},
                 transport_timeout_seconds=11.0,
             )
         if expected_error is PlatformToolProxyProviderError:
             assert error.value.billing.actual_cost_usd == 0.0
-            assert error.value.billing.actual_cost_provider == "deepseek"
+            assert error.value.billing.actual_cost_provider == provider
     finally:
         await client.aclose()
 

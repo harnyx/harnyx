@@ -242,7 +242,7 @@ def failure_billing(tool: str, billing: ProviderBillingMetadata | None) -> Provi
     if (
         tool in {"search_web", "fetch_page"}
         and billing is not None
-        and billing.actual_cost_provider == "deepseek"
+        and billing.actual_cost_provider in {"deepseek", "octen"}
         and billing.actual_cost_usd == 0.0
     ):
         return billing

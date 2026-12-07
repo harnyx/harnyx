@@ -133,6 +133,7 @@ _AUTHENTICATION_STATUSES_BY_PROVIDER: Mapping[str, frozenset[int]] = {
     "exa": frozenset({401}),
     "tavily": frozenset({401}),
     "deepseek": frozenset({401}),
+    "octen": frozenset({401, 403}),
     "vertex": frozenset({401}),
     "expand": frozenset({401}),
 }
@@ -1443,7 +1444,7 @@ def _settle_search_cost(
             },
         )
     if billing is not None and billing.actual_cost_usd is not None:
-        if billing.actual_cost_provider not in {"desearch", "parallel", "exa"}:
+        if billing.actual_cost_provider not in {"desearch", "parallel", "exa", "octen"}:
             raise ValueError(f"{tool_name} provider-backed success missing supported provider cost evidence")
         return _ActualCost(
             billing.actual_cost_usd,
@@ -1455,7 +1456,7 @@ def _settle_search_cost(
         )
 
     provider = billing.actual_cost_provider if billing is not None else str(request_provider)
-    if provider not in {"desearch", "parallel", "firecrawl", "exa", "tavily"} and not (
+    if provider not in {"desearch", "parallel", "firecrawl", "exa", "tavily", "octen"} and not (
         provider == "expand" and tool_name == "fetch_page"
     ):
         raise ValueError(f"{tool_name} provider-backed success missing supported provider cost evidence")

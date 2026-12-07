@@ -17,7 +17,14 @@ from harnyx_commons.tools import runtime_invoker as runtime_invoker_module
 from harnyx_commons.tools.executor import ToolInvocationContext
 from harnyx_commons.tools.provider_billing import ProviderBillingMetadata, SearchProviderResult
 from harnyx_commons.tools.runtime_invoker import DEFAULT_SEARCH_TOOL_TIMEOUT_SECONDS, RuntimeToolInvoker
-from harnyx_commons.tools.search_models import SearchWebResult, SearchWebSearchRequest, SearchWebSearchResponse
+from harnyx_commons.tools.search_models import (
+    FetchPageRequest,
+    FetchPageResponse,
+    FetchPageResult,
+    SearchWebResult,
+    SearchWebSearchRequest,
+    SearchWebSearchResponse,
+)
 
 pytestmark = pytest.mark.anyio("asyncio")
 
@@ -437,3 +444,71 @@ async def test_expand_search_is_invalid_even_without_configured_clients():
         await RuntimeToolInvoker(InMemoryReceiptLog()).invoke(
             "search_web", args=(), kwargs={"provider": "expand", "search_queries": ["query"]},
         )
+
+
+async def test_octen_search_and_fetch_settle_provider_returned_payg_cost_and_reject_missing_mode() -> None:
+    from pydantic import ValidationError
+
+    class _OctenProvider:
+        async def search_web(self, request: SearchWebSearchRequest) -> SearchProviderResult[SearchWebSearchResponse]:
+            assert request.provider == "octen"
+            return SearchProviderResult(
+                response=SearchWebSearchResponse(data=[SearchWebResult(link="https://octen.ai", snippet="snippet")]),
+                billing=ProviderBillingMetadata(
+                    actual_cost_provider="octen",
+                    actual_cost_usd=0.00375,
+                    source="response_body",
+                    provider_request_id="octen-req-1",
+                    usage_count=1,
+                    service="search_premier",
+                    currency="USD",
+                ),
+            )
+
+        async def fetch_page(self, request: FetchPageRequest) -> SearchProviderResult[FetchPageResponse]:
+            assert request.provider == "octen"
+            return SearchProviderResult(
+                response=FetchPageResponse(data=[FetchPageResult(url=request.url, content="clean markdown")]),
+                billing=ProviderBillingMetadata(
+                    actual_cost_provider="octen",
+                    actual_cost_usd=0.0025,
+                    source="response_body",
+                    provider_request_id="octen-req-2",
+                    usage_count=1,
+                    service="extract",
+                    currency="USD",
+                ),
+            )
+
+        async def aclose(self) -> None:
+            pass
+
+    provider = _OctenProvider()
+    invoker = RuntimeToolInvoker(
+        InMemoryReceiptLog(),
+        web_search_client=provider,
+        web_search_provider_name="octen",
+        fetch_page_client=provider,
+        fetch_page_provider_name="octen",
+    )
+
+    with pytest.raises(ValidationError, match="explicit mode"):
+        await invoker.invoke("search_web", args=(), kwargs={"provider": "octen", "search_queries": ["harnyx"]})
+
+    search_out = await invoker.invoke(
+        "search_web",
+        args=(),
+        kwargs={"provider": "octen", "search_queries": ["harnyx"], "provider_extra": {"mode": "premier"}},
+    )
+    assert search_out.actual_cost_provider == "octen"
+    assert search_out.actual_cost_usd == pytest.approx(0.00375)
+    assert search_out.actual_cost_evidence["settlement_source"] == "provider_returned"
+
+    fetch_out = await invoker.invoke(
+        "fetch_page",
+        args=(),
+        kwargs={"provider": "octen", "url": "https://octen.ai/"},
+    )
+    assert fetch_out.actual_cost_provider == "octen"
+    assert fetch_out.actual_cost_usd == pytest.approx(0.0025)
+    assert fetch_out.actual_cost_evidence["settlement_source"] == "provider_returned"

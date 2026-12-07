@@ -226,13 +226,64 @@ class TavilyFetchExtra(_SearchExtra):
         return self
 
 
+OctenSearchMode = Literal["fast", "dynamic", "premier"]
+OctenLanguage = Literal[
+    "ar", "de", "en", "es", "fr", "hi", "id", "it", "ja", "ko",
+    "nl", "pl", "pt", "ru", "th", "tr", "vi", "zh",
+]
+
+
+class OctenHighlightOptions(_SearchExtra):
+    enable: bool = True
+    max_tokens: int | None = Field(default=None, ge=100, le=20_000)
+
+
+class OctenFullContentOptions(_SearchExtra):
+    enable: bool = False
+    max_tokens: int | None = Field(default=None, ge=100, le=100_000)
+
+
+class OctenSearchExtra(_SearchExtra):
+    mode: OctenSearchMode
+    include_domains: tuple[str, ...] | None = Field(default=None, max_length=1200)
+    exclude_domains: tuple[str, ...] | None = Field(default=None, max_length=1200)
+    include_text: tuple[str, ...] | None = Field(default=None, max_length=5)
+    exclude_text: tuple[str, ...] | None = Field(default=None, max_length=5)
+    time_basis: Literal["auto", "published", "crawled"] | None = None
+    time_range: Literal["day", "week", "month", "year", "d", "w", "m", "y"] | None = None
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    language: tuple[OctenLanguage, ...] | None = None
+    highlight: OctenHighlightOptions | None = None
+    full_content: OctenFullContentOptions | None = None
+    format: Literal["markdown", "text"] | None = None
+    safesearch: Literal["off", "strict"] | None = None
+
+    def to_provider_payload(self) -> dict[str, Any]:
+        payload = super().to_provider_payload()
+        mode = payload.pop("mode")
+        if mode == "fast":
+            payload["result_type"] = "standard"
+        elif mode == "dynamic":
+            payload["result_type"] = "dynamic"
+        return payload
+
+
+class OctenFetchExtra(_SearchExtra):
+    mode: Literal["standard", "advanced", "auto"] = "standard"
+    query: str | None = Field(default=None, min_length=1, max_length=500)
+    max_age_seconds: int | None = Field(default=None, ge=300, le=31_536_000)
+    format: Literal["markdown", "text"] = "markdown"
+    timeout: int | None = Field(default=None, ge=1, le=60)
+
+
 SearchWebProviderExtra: TypeAlias = (
     DeepSeekSearchExtra | DeSearchSearchExtra | ParallelSearchExtra
-    | FirecrawlSearchExtra | ExaSearchExtra | TavilySearchExtra
+    | FirecrawlSearchExtra | ExaSearchExtra | TavilySearchExtra | OctenSearchExtra
 )
 FetchPageProviderExtra: TypeAlias = (
     DeepSeekFetchExtra | DeSearchFetchExtra | ParallelFetchExtra | FirecrawlFetchExtra
-    | ExaFetchExtra | TavilyFetchExtra | ExpandFetchExtra
+    | ExaFetchExtra | TavilyFetchExtra | ExpandFetchExtra | OctenFetchExtra
 )
 
 _SEARCH_MODELS = {
@@ -242,6 +293,7 @@ _SEARCH_MODELS = {
     "firecrawl": TypeAdapter(FirecrawlSearchExtra),
     "exa": TypeAdapter(ExaSearchExtra),
     "tavily": TypeAdapter(TavilySearchExtra),
+    "octen": TypeAdapter(OctenSearchExtra),
 }
 _FETCH_MODELS = {
     "deepseek": TypeAdapter(DeepSeekFetchExtra),
@@ -251,6 +303,7 @@ _FETCH_MODELS = {
     "firecrawl": TypeAdapter(FirecrawlFetchExtra),
     "exa": TypeAdapter(ExaFetchExtra),
     "tavily": TypeAdapter(TavilyFetchExtra),
+    "octen": TypeAdapter(OctenFetchExtra),
 }
 
 
@@ -271,6 +324,8 @@ __all__ = [
     "DeepSeekSearchExtra", "DeepSeekFetchExtra",
     "ExpandFetchExtra", "DeSearchFetchExtra", "DeSearchSearchExtra", "ExaFetchExtra", "ExaSearchExtra",
     "FetchPageProviderExtra", "FirecrawlFetchExtra", "FirecrawlSearchExtra",
+    "OctenFetchExtra", "OctenFullContentOptions", "OctenHighlightOptions", "OctenLanguage",
+    "OctenSearchExtra", "OctenSearchMode",
     "ParallelFetchExtra", "ParallelSearchExtra", "SearchWebProviderExtra",
     "TavilyFetchExtra", "TavilySearchExtra", "validate_search_provider_extra",
 ]

@@ -9,6 +9,8 @@ from harnyx_miner_sdk.tools.search_provider_extra import (
     ExaSearchExtra,
     FirecrawlFetchExtra,
     FirecrawlSearchExtra,
+    OctenFetchExtra,
+    OctenSearchExtra,
     TavilyFetchExtra,
 )
 
@@ -348,3 +350,73 @@ def test_deepseek_fetch_preserves_valid_url_and_citation_identity(url):
 
 def test_deepseek_url_constraints_do_not_change_other_providers():
     assert FetchPageRequest(provider="tavily", url="custom-page-id").url == "custom-page-id"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"provider": "octen", "search_queries": ["harnyx"]},
+        {"provider": "octen", "search_queries": ["harnyx"], "provider_extra": None},
+        {"provider": "octen", "search_queries": ["harnyx"], "provider_extra": {}},
+        {"provider": "octen", "search_queries": ["harnyx"], "provider_extra": {"mode": "standard"}},
+        {"provider": "octen", "search_queries": ["harnyx"], "provider_extra": {"mode": "fast", "include_images": True}},
+        {"provider": "octen", "search_queries": ["x" * 501], "provider_extra": {"mode": "fast"}},
+        {"provider": "octen", "search_queries": ["harnyx"], "num": 101, "provider_extra": {"mode": "fast"}},
+    ],
+)
+def test_octen_search_requires_explicit_mode_and_valid_limits(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SearchWebSearchRequest.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_payload"),
+    [
+        ("fast", {"result_type": "standard"}),
+        ("dynamic", {"result_type": "dynamic"}),
+        ("premier", {}),
+    ],
+)
+def test_octen_search_accepts_explicit_modes_and_translates_wire_payload(
+    mode: str, expected_payload: dict[str, object]
+) -> None:
+    request = SearchWebSearchRequest.model_validate(
+        {
+            "provider": "octen",
+            "search_queries": ["harnyx"],
+            "num": 10,
+            "provider_extra": {"mode": mode, "include_domains": ["octen.ai"]},
+        }
+    )
+
+    assert isinstance(request.provider_extra, OctenSearchExtra)
+    assert request.provider_extra.mode == mode
+    assert request.provider_extra.to_provider_payload() == {
+        **expected_payload,
+        "include_domains": ["octen.ai"],
+    }
+    dumped = request.model_dump(exclude_none=True, mode="json")
+    assert dumped["provider_extra"]["mode"] == mode
+
+
+def test_octen_fetch_accepts_optional_extract_options_and_enforces_url_limit() -> None:
+    default_req = FetchPageRequest.model_validate({"provider": "octen", "url": "https://octen.ai/"})
+    assert default_req.provider_extra is None
+
+    custom_req = FetchPageRequest.model_validate(
+        {
+            "provider": "octen",
+            "url": "https://octen.ai/",
+            "provider_extra": {"mode": "advanced", "query": "pricing", "format": "text", "timeout": 45},
+        }
+    )
+    assert isinstance(custom_req.provider_extra, OctenFetchExtra)
+    assert custom_req.provider_extra.to_provider_payload() == {
+        "mode": "advanced",
+        "query": "pricing",
+        "format": "text",
+        "timeout": 45,
+    }
+
+    with pytest.raises(ValidationError, match="2048"):
+        FetchPageRequest.model_validate({"provider": "octen", "url": "https://octen.ai/" + ("a" * 2040)})

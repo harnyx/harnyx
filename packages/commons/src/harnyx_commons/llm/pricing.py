@@ -51,6 +51,12 @@ PARALLEL_SEARCH_BASE_COST_USD = 0.005
 PARALLEL_SEARCH_TURBO_BASE_COST_USD = 0.001
 PARALLEL_SEARCH_ADDITIONAL_RESULT_COST_USD = 0.001
 PARALLEL_EXTRACT_URL_COST_USD = 0.001
+# Octen Pay-As-You-Go API rates, verified 2026-12-04: https://docs.octen.ai/overview/pricing.md
+OCTEN_SEARCH_FAST_COST_USD = 0.001
+OCTEN_SEARCH_PREMIER_COST_USD = 0.00375
+OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD = 0.0005
+OCTEN_EXTRACT_STANDARD_URL_COST_USD = 0.001
+OCTEN_EXTRACT_ADVANCED_URL_COST_USD = 0.0025
 VERTEX_GROUNDED_PER_1K = 35.0
 VERTEX_GEMINI3_GROUNDED_PER_1K = 14.0
 VERTEX_CLAUDE_WEB_SEARCH_PER_1K = 10.0
@@ -455,8 +461,43 @@ def price_parallel_extract(*, url_count: int) -> float:
     return float(url_count) * PARALLEL_EXTRACT_URL_COST_USD
 
 
+def price_octen_search(
+    *,
+    mode: Literal["fast", "dynamic", "premier"],
+    num_search_queries: int = 1,
+    full_content_extra_count: int = 0,
+) -> float:
+    """Return PAYG USD cost for one Octen Web Search or Web Search Premier request."""
+    if num_search_queries < 0:
+        raise ValueError("num_search_queries must be non-negative")
+    if full_content_extra_count < 0:
+        raise ValueError("full_content_extra_count must be non-negative")
+    query_rate = OCTEN_SEARCH_PREMIER_COST_USD if mode == "premier" else OCTEN_SEARCH_FAST_COST_USD
+    return (
+        (float(num_search_queries) * query_rate)
+        + (float(full_content_extra_count) * OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD)
+    )
+
+
+def price_octen_extract(*, standard_urls: int = 0, advanced_urls: int = 0) -> float:
+    """Return PAYG USD cost for one Octen Extract request."""
+    if standard_urls < 0:
+        raise ValueError("standard_urls must be non-negative")
+    if advanced_urls < 0:
+        raise ValueError("advanced_urls must be non-negative")
+    return (
+        (float(standard_urls) * OCTEN_EXTRACT_STANDARD_URL_COST_USD)
+        + (float(advanced_urls) * OCTEN_EXTRACT_ADVANCED_URL_COST_USD)
+    )
+
+
 __all__ = [
     "DEEPSEEK_SEARCH_USD_PER_SUCCESSFUL_REQUEST",
+    "OCTEN_EXTRACT_ADVANCED_URL_COST_USD",
+    "OCTEN_EXTRACT_STANDARD_URL_COST_USD",
+    "OCTEN_SEARCH_FAST_COST_USD",
+    "OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD",
+    "OCTEN_SEARCH_PREMIER_COST_USD",
     "PARALLEL_EXTRACT_URL_COST_USD",
     "PARALLEL_SEARCH_ADDITIONAL_RESULT_COST_USD",
     "PARALLEL_SEARCH_BASE_COST_USD",
@@ -471,6 +512,8 @@ __all__ = [
     "lookup_pricing",
     "price_llm",
     "price_miner_llm",
+    "price_octen_extract",
+    "price_octen_search",
     "price_parallel_extract",
     "price_parallel_search",
     "price_search",

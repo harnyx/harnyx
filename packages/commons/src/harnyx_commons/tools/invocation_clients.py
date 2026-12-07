@@ -11,7 +11,7 @@ from typing import Annotated, Literal, cast
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
 
-from harnyx_commons.clients import DEEPSEEK, DESEARCH, EXA, EXPAND, FIRECRAWL, PARALLEL, TAVILY
+from harnyx_commons.clients import DEEPSEEK, DESEARCH, EXA, EXPAND, FIRECRAWL, OCTEN, PARALLEL, TAVILY
 from harnyx_commons.config.bedrock import BedrockSettings
 from harnyx_commons.config.llm import (
     AI_SEARCH_PROVIDER_NAMES,
@@ -83,6 +83,7 @@ from harnyx_commons.tools.embedding_models import (
 from harnyx_commons.tools.exa import ExaClient
 from harnyx_commons.tools.expand import ExpandClient
 from harnyx_commons.tools.firecrawl import FirecrawlClient
+from harnyx_commons.tools.octen import OctenClient
 from harnyx_commons.tools.parallel import ParallelClient
 from harnyx_commons.tools.ports import (
     AiSearchProviderPort,
@@ -336,6 +337,8 @@ def build_web_search_provider_for_name(
             max_concurrent=llm_settings.tavily_max_concurrent,
             include_payloads_in_logs=include_payloads_in_logs,
         )
+    if provider_name == "octen":
+        raise ProviderCredentialUnavailableError("octen")
     raise AssertionError(f"unsupported parsed search provider: {provider_name}")
 
 
@@ -402,6 +405,15 @@ def build_miner_paid_web_search_provider(
             base_url=TAVILY.base_url,
             api_key=explicit_key,
             timeout=_effective_client_timeout(TAVILY.timeout_seconds, timeout),
+            max_concurrent=None,
+            max_response_bytes=max_response_bytes,
+            include_payloads_in_logs=include_payloads_in_logs,
+        )
+    if provider_name == "octen":
+        return OctenClient(
+            base_url=OCTEN.base_url,
+            api_key=explicit_key,
+            timeout=_effective_client_timeout(OCTEN.timeout_seconds, timeout),
             max_concurrent=None,
             max_response_bytes=max_response_bytes,
             include_payloads_in_logs=include_payloads_in_logs,
@@ -525,6 +537,8 @@ def _embedding_api_key(*, provider: EmbeddingProviderName, llm_settings: LlmSett
 
 
 def _require_configured_search_credential(*, provider: SearchProviderName, llm_settings: LlmSettings) -> None:
+    if provider == "octen":
+        raise ProviderCredentialUnavailableError(provider)
     api_key = {
         "desearch": llm_settings.desearch_api_key_value,
         "parallel": llm_settings.parallel_api_key_value,

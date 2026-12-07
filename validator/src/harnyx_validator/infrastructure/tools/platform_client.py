@@ -866,7 +866,7 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
                         and error_payload["billing"].get("actual_cost_provider") != "openrouter"
                         else _OpenRouterProxyBilling.model_validate(error_payload["billing"])
                         if tool in RECOVERABLE_INFERENCE_TOOLS
-                        else _DeepSeekProxyBilling.model_validate(error_payload["billing"])
+                        else _ZeroCostSearchProxyBilling.model_validate(error_payload["billing"])
                     )
                     billing = (
                         parsed_billing.to_billing()
@@ -1329,10 +1329,10 @@ class _DecisionProxyBilling(BaseModel):
     usage: DecisionUsage | None = None
 
 
-class _DeepSeekProxyBilling(BaseModel):
+class _ZeroCostSearchProxyBilling(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     actual_cost_usd: float = Field(ge=0, le=0, allow_inf_nan=False)
-    actual_cost_provider: Literal["deepseek"]
+    actual_cost_provider: Literal["deepseek", "octen"]
     usage: None = None
 
 
