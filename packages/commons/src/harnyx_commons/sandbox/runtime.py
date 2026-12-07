@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -18,6 +19,9 @@ DOCKER_BINARY: Final[str] = "/usr/bin/docker"
 HOST_PROBE_ADDRESS: Final[str] = "host.docker.internal"
 SANDBOX_INVOCATION_OUTPUT_PREFIX: Final[str] = "HARNYX_SANDBOX_INVOCATION_OUTPUT "
 SANDBOX_ARTIFACT_OUTPUT_PREFIX: Final[str] = "HARNYX_SANDBOX_ARTIFACT_OUTPUT "
+_ROUTINE_SANDBOX_ACCESS_LOG_RE: Final[re.Pattern[str]] = re.compile(
+    r'^INFO:\s+\S+\s+-\s+"GET /(?:resources|healthz) HTTP/\d+(?:\.\d+)?" 200(?: OK)?$'
+)
 
 
 class _SandboxArtifactOutput(BaseModel):
@@ -91,6 +95,8 @@ def _consume_sandbox_log(sandbox_log: logging.Logger, line: str) -> None:
         model = _SandboxInvocationOutput
         event = "sandbox_invocation.output"
     else:
+        if _ROUTINE_SANDBOX_ACCESS_LOG_RE.match(line):
+            return
         sandbox_log.info("%s", line)
         return
     raw_record = line.removeprefix(prefix)

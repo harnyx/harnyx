@@ -883,23 +883,25 @@ class ToolExecutor:
             "llm_tokens": result.llm_tokens,
             "usage": asdict(result.usage_details) if result.usage_details else None,
         }
-        if result.payloads_recorded or (
-            log_context.get("provider_credential_source") == ProviderCredentialSource.PLATFORM.value
+        tool_logger.info("tool call completed", extra=log_fields)
+        if (
+            result.payloads_recorded
+            or log_context.get("provider_credential_source") == ProviderCredentialSource.PLATFORM.value
+            or not tool_logger.isEnabledFor(logging.DEBUG)
         ):
-            tool_logger.info("tool call completed", extra=log_fields)
             return
 
         response_preview = _summarize_value(result.response_payload, limit=500)
         results_preview = _summarize_value(result.results, limit=200)
 
-        tool_logger.info(
-            "tool call completed: response_preview=%s results_preview=%s",
-            response_preview,
-            results_preview,
+        tool_logger.debug(
+            "tool call completed previews",
             extra={
-                **log_fields,
-                "response_preview": response_preview,
-                "results_preview": results_preview,
+                "data": {
+                    **log_fields,
+                    "response_preview": response_preview,
+                    "results_preview": results_preview,
+                }
             },
         )
 

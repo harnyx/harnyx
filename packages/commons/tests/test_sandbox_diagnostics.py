@@ -436,3 +436,68 @@ def _precreate_public_file(path: Path) -> None:
 
 def _assert_private_mode(path: Path, expected_mode: int) -> None:
     assert stat.S_IMODE(path.stat().st_mode) == expected_mode
+
+
+def test_consume_sandbox_log_drops_routine_probe_access_logs_and_preserves_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from uuid import uuid4
+
+    from harnyx_commons.sandbox.runtime import (
+        SANDBOX_ARTIFACT_OUTPUT_PREFIX,
+        SANDBOX_INVOCATION_OUTPUT_PREFIX,
+        _consume_sandbox_log,
+    )
+
+    sandbox_log = logging.getLogger("test.sandbox.runtime")
+    session_id = uuid4()
+    artifact_line = SANDBOX_ARTIFACT_OUTPUT_PREFIX + json.dumps(
+        {"entrypoint": "query", "stream": "stdout", "message": "compiled"}
+    )
+    invocation_line = SANDBOX_INVOCATION_OUTPUT_PREFIX + json.dumps(
+        {"entrypoint": "query", "stream": "stderr", "message": "worker note", "session_id": str(session_id)}
+    )
+    dropped_lines = [
+        'INFO:     172.18.0.2:54321 - "GET /resources HTTP/1.1" 200 OK',
+        'INFO:     127.0.0.1:45678 - "GET /healthz HTTP/1.1" 200 OK',
+        'INFO:     172.18.0.2:54321 - "GET /resources HTTP/1.0" 200',
+    ]
+    preserved_lines = [
+        'INFO:     172.18.0.2:54321 - "GET /resources HTTP/1.1" 401 Unauthorized',
+        'INFO:     172.18.0.2:54321 - "GET /healthz HTTP/1.1" 500 Internal Server Error',
+        'INFO:     172.18.0.2:54321 - "POST /admission HTTP/1.1" 200 OK',
+        "WARNING:  sandbox worker warning",
+        "ERROR:    Exception in ASGI application",
+        "Traceback (most recent call last):",
+        "harnyx_sandbox: query killed by cgroup OOM",
+        artifact_line,
+        invocation_line,
+    ]
+
+    with caplog.at_level(logging.INFO, logger=sandbox_log.name):
+        for line in (*dropped_lines, *preserved_lines):
+            _consume_sandbox_log(sandbox_log, line)
+
+    messages = [record.getMessage() for record in caplog.records]
+    for dropped in dropped_lines:
+        assert dropped not in messages
+    assert 'INFO:     172.18.0.2:54321 - "GET /resources HTTP/1.1" 401 Unauthorized' in messages
+    assert 'INFO:     172.18.0.2:54321 - "GET /healthz HTTP/1.1" 500 Internal Server Error' in messages
+    assert 'INFO:     172.18.0.2:54321 - "POST /admission HTTP/1.1" 200 OK' in messages
+    assert "WARNING:  sandbox worker warning" in messages
+    assert "ERROR:    Exception in ASGI application" in messages
+    assert "Traceback (most recent call last):" in messages
+    assert "harnyx_sandbox: query killed by cgroup OOM" in messages
+
+    artifact_record = next(record for record in caplog.records if record.getMessage() == "sandbox_artifact.output")
+    assert artifact_record.data == {"entrypoint": "query", "stream": "stdout", "message": "compiled"}
+    invocation_record = next(
+        record for record in caplog.records if record.getMessage() == "sandbox_invocation.output"
+    )
+    assert invocation_record.data == {
+        "entrypoint": "query",
+        "stream": "stderr",
+        "message": "worker note",
+        "session_id": str(session_id),
+    }

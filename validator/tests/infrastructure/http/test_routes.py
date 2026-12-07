@@ -639,3 +639,103 @@ def test_execute_tool_openapi_excludes_repo_tools() -> None:
     assert "search_repo" not in tool_enum
     assert "get_repo_file" not in tool_enum
     assert "search_ai" not in tool_enum
+
+
+def test_execute_tool_error_log_sanitizes_prompt_and_omits_traceback_for_expected_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from harnyx_commons.errors import ToolProviderError
+
+    class _DetailedProviderFailingExecutor:
+        async def execute(self, request):
+            del request
+            raise ToolProviderError("x" * 1000, provider="chutes")
+
+    provider = DemoDependencyProvider()
+    provider.dependencies = ToolRouteDeps(
+        tool_executor=_DetailedProviderFailingExecutor(),
+        tool_concurrency_limiter=provider.tool_concurrency_limiter,
+    )
+    app = create_test_app(provider)
+    client = TestClient(app)
+    prompt_sentinel = "SENSITIVE_PROMPT_PAYLOAD_12KB"
+
+    with caplog.at_level(logging.ERROR, logger="harnyx_validator.http"):
+        response = client.post(
+            "/v1/tools/execute",
+            json={
+                "tool": "llm_chat",
+                "args": [prompt_sentinel],
+                "kwargs": {
+                    "model": "deepseek-v3",
+                    "messages": [{"role": "user", "content": prompt_sentinel}],
+                },
+            },
+            headers={
+                "x-platform-token": DEMO_SESSION_TOKEN,
+                SESSION_ID_HEADER: str(provider.session.session_id),
+            },
+        )
+
+    assert response.status_code == 400
+    record = next(
+        rec
+        for rec in caplog.records
+        if rec.name == "harnyx_validator.http" and rec.msg == "tool execution failed"
+    )
+    assert not record.exc_info
+    assert prompt_sentinel not in record.getMessage()
+    assert prompt_sentinel not in str(record.data)
+    assert record.data["tool"] == "llm_chat"
+    assert record.data["session_id"] == str(provider.session.session_id)
+    assert record.data["request_session_id"] == str(provider.session.session_id)
+    assert record.data["model"] == "deepseek-v3"
+    assert record.data["provider"] == "chutes"
+    assert record.data["error_type"] == "ToolProviderError"
+    assert len(record.data["error_detail"]) <= 512
+    assert record.data["error_detail"].endswith("... (truncated)")
+
+
+def test_execute_tool_error_log_retains_traceback_for_unexpected_runtime_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    class _UnexpectedRuntimeFailingExecutor:
+        async def execute(self, request):
+            del request
+            raise RuntimeError("unexpected internal invariant failure")
+
+    provider = DemoDependencyProvider()
+    provider.dependencies = ToolRouteDeps(
+        tool_executor=_UnexpectedRuntimeFailingExecutor(),
+        tool_concurrency_limiter=provider.tool_concurrency_limiter,
+    )
+    app = create_test_app(provider)
+    client = TestClient(app)
+
+    with caplog.at_level(logging.ERROR, logger="harnyx_validator.http"):
+        response = client.post(
+            "/v1/tools/execute",
+            json={
+                "tool": "search_web",
+                "args": [],
+                "kwargs": {"query": "secret-query"},
+            },
+            headers={
+                "x-platform-token": DEMO_SESSION_TOKEN,
+                SESSION_ID_HEADER: str(provider.session.session_id),
+            },
+        )
+
+    assert response.status_code == 400
+    record = next(
+        rec
+        for rec in caplog.records
+        if rec.name == "harnyx_validator.http" and rec.msg == "tool execution failed"
+    )
+    assert record.exc_info is not None
+    assert record.data["error_type"] == "RuntimeError"
+    assert "secret-query" not in str(record.data)

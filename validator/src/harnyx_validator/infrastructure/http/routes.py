@@ -28,7 +28,15 @@ from harnyx_commons.endpoint_execution import (
     EndpointProgress,
     parse_delegation_header,
 )
-from harnyx_commons.errors import ConcurrencyLimitError, ToolProviderError
+from harnyx_commons.errors import (
+    BudgetExceededError,
+    ConcurrencyLimitError,
+    ProviderCredentialUnavailableError,
+    SessionBudgetExhaustedError,
+    ToolInvocationRejectedError,
+    ToolInvocationTimeoutError,
+    ToolProviderError,
+)
 from harnyx_commons.llm.provider import LlmProviderConfigurationError
 from harnyx_commons.llm.provider_error_summary import public_llm_provider_failure_summary
 from harnyx_commons.llm.providers.openai_stream import OpenAiStreamError
@@ -487,19 +495,62 @@ def add_control_routes(
     app.openapi = reference_openapi  # type: ignore[invalid-assignment] -- FastAPI OpenAPI hook.
 
 
+_TOOL_ERROR_DETAIL_LIMIT = 512
+_TOOL_METADATA_FIELD_LIMIT = 128
+_EXPECTED_TOOL_ERROR_TYPES = (
+    ToolProviderError,
+    ConcurrencyLimitError,
+    BudgetExceededError,
+    SessionBudgetExhaustedError,
+    ToolInvocationTimeoutError,
+    ProviderCredentialUnavailableError,
+    ToolInvocationRejectedError,
+    LookupError,
+    PermissionError,
+    ValueError,
+)
+
+
+def _bounded_log_text(value: str, *, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    suffix = "... (truncated)"
+    return value[: max(0, limit - len(suffix))] + suffix
+
+
+def _safe_string_field(value: object, *, limit: int = _TOOL_METADATA_FIELD_LIMIT) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    return _bounded_log_text(stripped, limit=limit)
+
+
 def _log_tool_error(
     request_session_id: UUID,
     invocation: ToolInvocationRequest,
     exc: Exception,
 ) -> None:
-    logger.exception(
-        "tool execution failed (tool=%s session_id=%s request_session_id=%s args=%s kwargs=%s)",
-        invocation.tool,
-        str(invocation.session_id),
-        str(request_session_id),
-        tuple(invocation.args),
-        dict(invocation.kwargs),
-        extra={"error_detail": str(exc)},
+    data: dict[str, object] = {
+        "tool": invocation.tool,
+        "session_id": str(invocation.session_id),
+        "request_session_id": str(request_session_id),
+        "error_type": exc.__class__.__name__,
+        "error_detail": _bounded_log_text(str(exc), limit=_TOOL_ERROR_DETAIL_LIMIT),
+    }
+    model = _safe_string_field(invocation.kwargs.get("model"))
+    if model is not None:
+        data["model"] = model
+    provider = _safe_string_field(getattr(exc, "provider", None)) or _safe_string_field(
+        invocation.kwargs.get("provider")
+    )
+    if provider is not None:
+        data["provider"] = provider
+    logger.error(
+        "tool execution failed",
+        exc_info=not isinstance(exc, _EXPECTED_TOOL_ERROR_TYPES),
+        extra={"data": data},
     )
 
 

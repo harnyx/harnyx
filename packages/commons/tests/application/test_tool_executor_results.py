@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from harnyx_commons.infrastructure.state.session_registry import InMemorySession
 from harnyx_commons.infrastructure.state.token_registry import InMemoryTokenRegistry
 from harnyx_commons.json_types import JsonObject, JsonValue
 from harnyx_commons.llm.schema import LlmChoice, LlmChoiceMessage, LlmMessageContentPart, LlmResponse, LlmUsage
+from harnyx_commons.observability.logging import ExtrasFormatter
 from harnyx_commons.tools.dto import ToolInvocationRequest
 from harnyx_commons.tools.executor import ToolCallRecorder, ToolExecutor, ToolInvocationContext, ToolInvocationOutput
 from harnyx_commons.tools.runtime_invoker import RuntimeToolInvoker
@@ -352,7 +354,9 @@ async def test_platform_provider_success_log_omits_response_payload(
 
 @pytest.mark.parametrize("recorded", [False, True])
 async def test_completion_payload_logs_require_durable_receipt_acknowledgement(
-    caplog: pytest.LogCaptureFixture, recorded: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded: bool,
 ) -> None:
     """Keep unpersisted evidence, but avoid re-logging payloads after durable recording."""
     now = datetime.now(UTC)
@@ -373,19 +377,68 @@ async def test_completion_payload_logs_require_durable_receipt_acknowledgement(
     assert completion["session_id"] == str(session.session_id)
     assert completion["budget"] is not None
     assert result.response_payload == payload
+    info = next(
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and record.message == "tool call completed"
+    )
+    assert info.receipt_id == result.receipt.receipt_id
+    assert info.tool_name == "search_web"
+    assert info.session_id == str(session.session_id)
+    assert not hasattr(info, "response_preview")
+    assert not hasattr(info, "results_preview")
+
+    formatter = ExtrasFormatter("%(levelname)s %(name)s: %(message)s")
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    info_console = formatter.format(info)
+    assert "response_preview" not in info_console
+    assert "results_preview" not in info_console
+    assert "provider response evidence" not in info_console
+
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    info_json = json.loads(formatter.format(info))
+    assert info_json["message"] == "tool call completed"
+    assert "data" not in info_json
+    assert "response_preview" not in info_json
+    assert "results_preview" not in info_json
+
     if recorder is not None:
         saved = recorder.terminals[0].details
         assert saved.request_payload == {"args": [], "kwargs": {"query": "request evidence"}}
         assert saved.response_payload == payload
         assert completion["request"] is None
         assert completion["response"] is None
-        info = next(record for record in caplog.records if record.message == "tool call completed")
-        assert not hasattr(info, "response_preview")
-        assert not hasattr(info, "results_preview")
+        assert not any(record.message == "tool call completed previews" for record in caplog.records)
+        assert not any("response_preview" in formatter.format(record) for record in caplog.records)
+        assert not any("results_preview" in formatter.format(record) for record in caplog.records)
     else:
         assert completion["request"] == {"args": [], "kwargs": {"query": "request evidence"}}
         assert completion["response"] == payload
-        assert any(hasattr(record, "response_preview") for record in caplog.records)
+        preview = next(
+            record
+            for record in caplog.records
+            if record.levelno == logging.DEBUG and record.message == "tool call completed previews"
+        )
+        assert "response_preview=" not in preview.getMessage()
+        assert "results_preview=" not in preview.getMessage()
+
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+        preview_console = formatter.format(preview)
+        assert "tool call completed previews | data=" in preview_console
+        assert '"response_preview":' in preview_console
+        assert '"results_preview":' in preview_console
+        assert "provider response evidence" in preview_console
+
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+        preview_json = json.loads(formatter.format(preview))
+        assert preview_json["message"] == "tool call completed previews"
+        assert preview_json["severity"] == "DEBUG"
+        assert preview_json["data"]["receipt_id"] == result.receipt.receipt_id
+        assert preview_json["data"]["session_id"] == str(session.session_id)
+        assert preview_json["data"]["tool_name"] == "search_web"
+        assert "provider response evidence" in preview_json["data"]["response_preview"]
+        assert preview_json["data"]["results_preview"]
 
 
 async def test_failed_receipt_write_keeps_failure_and_start_payload_logs(

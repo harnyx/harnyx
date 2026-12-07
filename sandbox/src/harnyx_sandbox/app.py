@@ -202,7 +202,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         import uvicorn
 
         logger.info("starting uvicorn on %s:%s", args.host, args.port)
-        uvicorn.run("harnyx_sandbox.app:app", host=args.host, port=args.port, log_level="info")
+        uvicorn.run(
+            "harnyx_sandbox.app:app",
+            host=args.host,
+            port=args.port,
+            log_level="info",
+            access_log=False,
+        )
     else:
         parser.print_help()
 

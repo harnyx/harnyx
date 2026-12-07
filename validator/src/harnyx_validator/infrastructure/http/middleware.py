@@ -10,7 +10,17 @@ from fastapi import Request
 
 logger = logging.getLogger("harnyx_validator.http")
 _LOW_NOISE_PROBE_PATHS = frozenset({"/healthz", "/readyz"})
+_OMIT_BODY_PATHS = frozenset({"/v1/tools/execute"})
+_REDACTED_BODY_EXACT_PATHS = frozenset({"/v1/tools/images"})
 _REQUEST_ID_SCOPE_KEY = "harnyx_request_id"
+
+
+def _omit_body_for_path(path: str) -> bool:
+    return path.rstrip("/") in _OMIT_BODY_PATHS
+
+
+def _redact_body_for_path(path: str) -> bool:
+    return "/validator/endpoint-assignments" in path or path.rstrip("/") in _REDACTED_BODY_EXACT_PATHS
 
 
 async def request_logging_middleware(
@@ -20,29 +30,13 @@ async def request_logging_middleware(
     request_id = request.headers.get("x-request-id", uuid4().hex)
     request.state.request_id = request_id
     request.scope[_REQUEST_ID_SCOPE_KEY] = request_id
-    log_level = logging.DEBUG if request.url.path in _LOW_NOISE_PROBE_PATHS else logging.INFO
+    path = request.url.path
+    is_low_noise_probe = path in _LOW_NOISE_PROBE_PATHS
     request_line = _format_request_line(request)
     query_params = list(request.query_params.multi_items())
-
-    body_str = (
-        "<redacted>"
-        if "/validator/endpoint-assignments" in request.url.path or request.url.path.rstrip("/") == "/v1/tools/images"
-        else _truncate_body(await request.body())
-    )
-    logger.log(
-        log_level,
-        "request_received",
-        extra={
-            "data": {
-                "request_id": request_id,
-                "request_line": request_line,
-                "method": request.method,
-                "path": request.url.path,
-                "query_params": query_params,
-                "body": body_str,
-            },
-        },
-    )
+    omit_body = _omit_body_for_path(path)
+    redact_body = _redact_body_for_path(path)
+    body_bytes = b"" if (omit_body or redact_body) else await request.body()
 
     start = time.perf_counter()
     try:
@@ -55,7 +49,7 @@ async def request_logging_middleware(
                     "request_id": request_id,
                     "request_line": request_line,
                     "method": request.method,
-                    "path": request.url.path,
+                    "path": path,
                     "query_params": query_params,
                 },
             },
@@ -64,21 +58,23 @@ async def request_logging_middleware(
 
     duration = time.perf_counter() - start
     status_code = response.status_code
+    completion_log_level = logging.DEBUG if (is_low_noise_probe and status_code < 400) else logging.INFO
+    completion_data: dict[str, Any] = {
+        "request_id": request_id,
+        "request_line": request_line,
+        "method": request.method,
+        "path": path,
+        "query_params": query_params,
+        "status_code": status_code,
+        "duration_ms": round(duration * 1000, 2),
+    }
+    if status_code >= 400 and not omit_body:
+        completion_data["body"] = "<redacted>" if redact_body else _truncate_body(body_bytes)
 
     logger.log(
-        log_level,
+        completion_log_level,
         "request_completed",
-        extra={
-            "data": {
-                "request_id": request_id,
-                "request_line": request_line,
-                "method": request.method,
-                "path": request.url.path,
-                "query_params": query_params,
-                "status_code": status_code,
-                "duration_ms": round(duration * 1000, 2),
-            },
-        },
+        extra={"data": completion_data},
     )
     return response
 

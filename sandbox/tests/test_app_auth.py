@@ -216,3 +216,25 @@ async def test_observed_disconnect_cannot_continue_admission(cold_compiler):
             ready.set_result(None)
         await asyncio.gather(response, return_exceptions=True)
         await harness.close()
+
+
+def test_sandbox_main_disables_uvicorn_access_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from harnyx_sandbox.app import main
+
+    captured: dict[str, object] = {}
+
+    def fake_run(app_ref: str, **kwargs: object) -> None:
+        captured["app_ref"] = app_ref
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    main(["--serve", "--host", "127.0.0.1", "--port", "9001"])
+
+    assert captured["app_ref"] == "harnyx_sandbox.app:app"
+    assert captured["kwargs"] == {
+        "host": "127.0.0.1",
+        "port": 9001,
+        "log_level": "info",
+        "access_log": False,
+    }
