@@ -259,7 +259,7 @@ async def test_similarity_judge_returns_classification_and_validator_reasoning()
     assert llm_request.postprocessor is not None
 
 
-async def test_similarity_judge_includes_current_time_in_system_message() -> None:
+async def test_similarity_judge_includes_current_time_in_user_message_with_static_system_prompt() -> None:
     current_datetime = datetime(2026, 8, 27, 4, 30, tzinfo=UTC)
     llm = StubLlmProvider()
     service = SimilarityJudge(
@@ -284,9 +284,52 @@ async def test_similarity_judge_includes_current_time_in_system_message() -> Non
     )
 
     system_prompt = llm.requests[0].messages[0].content[0].text
-    assert system_prompt.startswith(
+    user_prompt = llm.requests[0].messages[1].content[0].text
+    assert "Current datetime in UTC:" not in system_prompt
+    assert "Current Unix timestamp:" not in system_prompt
+    assert user_prompt.startswith(
         "Current datetime in UTC: 2026-08-27T04:30:00+00:00\nCurrent Unix timestamp: 1787805000\n\n"
     )
+
+
+async def test_similarity_judge_keeps_system_prompt_byte_identical_across_calls_over_time() -> None:
+    """Future failure: per-call timestamps in the system prompt bust automatic LLM prefix caching."""
+    timestamps = iter(
+        (
+            datetime(2026, 8, 27, 4, 30, 1, 123456, tzinfo=UTC),
+            datetime(2026, 8, 27, 4, 31, 9, 654321, tzinfo=UTC),
+        )
+    )
+    llm = StubLlmProvider()
+    service = SimilarityJudge(
+        llm_provider=llm,
+        config=SimilarityJudgeConfig(
+            provider="chutes",
+            model="google/gemma-4-31B-turbo-TEE",
+        ),
+        clock=lambda: next(timestamps),
+    )
+    request = SimilarityJudgeRequest(
+        batch_id=uuid4(),
+        candidate_artifact_id=uuid4(),
+        reference_artifact_id=uuid4(),
+        candidate_miner_uid=20,
+        reference_miner_uid=10,
+        reference_script="def answer(): return 'old'",
+        candidate_diff="+ def answer(): return 'new'",
+    )
+
+    await service.judge(request)
+    await service.judge(request)
+
+    first_system = llm.requests[0].messages[0].content[0].text
+    second_system = llm.requests[1].messages[0].content[0].text
+    first_user = llm.requests[0].messages[1].content[0].text
+    second_user = llm.requests[1].messages[1].content[0].text
+    assert first_system == second_system
+    assert first_system.encode("utf-8") == second_system.encode("utf-8")
+    assert first_user.startswith("Current datetime in UTC: 2026-08-27T04:30:01.123456+00:00\n")
+    assert second_user.startswith("Current datetime in UTC: 2026-08-27T04:31:09.654321+00:00\n")
 
 
 async def test_similarity_judge_gives_repeated_comparisons_distinct_invocation_ids() -> None:
@@ -359,10 +402,12 @@ async def test_similarity_judge_snapshots_datetime_before_trying_fallback_models
     )
 
     system_prompts = [request.messages[0].content[0].text for request in llm.requests]
+    user_prompts = [request.messages[1].content[0].text for request in llm.requests]
     assert clock_calls == 1
+    assert system_prompts[0] == system_prompts[1]
     assert all(
         prompt.startswith("Current datetime in UTC: 2026-08-27T04:30:00+00:00\nCurrent Unix timestamp: 1787805000\n\n")
-        for prompt in system_prompts
+        for prompt in user_prompts
     )
 
 

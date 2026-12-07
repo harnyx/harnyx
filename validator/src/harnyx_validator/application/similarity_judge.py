@@ -226,12 +226,17 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _system_prompt_at(current_datetime: datetime) -> str:
+def _user_prompt(request: SimilarityJudgeRequest, *, current_datetime: datetime) -> str:
     current_utc_datetime = current_datetime.astimezone(UTC)
     return (
         f"Current datetime in UTC: {current_utc_datetime.isoformat()}\n"
         f"Current Unix timestamp: {int(current_utc_datetime.timestamp())}\n\n"
-        f"{_SYSTEM_PROMPT}"
+        f"{_USER_PROMPT_PREFIX}"
+        + json.dumps(
+            _build_similarity_payload(request),
+            ensure_ascii=False,
+            indent=2,
+        )
     )
 
 
@@ -429,19 +434,12 @@ class SimilarityJudge:
             messages=(
                 LlmMessage(
                     role="system",
-                    content=(LlmMessageContentPart.input_text(_system_prompt_at(current_datetime)),),
+                    content=(LlmMessageContentPart.input_text(_SYSTEM_PROMPT),),
                 ),
                 LlmMessage(
                     role="user",
                     content=(
-                        LlmMessageContentPart.input_text(
-                            _USER_PROMPT_PREFIX
-                            + json.dumps(
-                                _build_similarity_payload(request),
-                                ensure_ascii=False,
-                                indent=2,
-                            )
-                        ),
+                        LlmMessageContentPart.input_text(_user_prompt(request, current_datetime=current_datetime)),
                     ),
                 ),
             ),
