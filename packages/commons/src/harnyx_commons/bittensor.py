@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-import bittensor as bt
+from bittensor_wallet import Keypair
 
 _CANONICAL_SEPARATOR = "\n"
 _HEADER_PATTERN = re.compile(
@@ -104,7 +104,7 @@ def verify_signed_request(
         raise VerificationError("invalid_signature_length", "Signature must be 64 bytes")
 
     try:
-        keypair = bt.Keypair(ss58_address=parsed.ss58)
+        keypair = Keypair(ss58_address=parsed.ss58)
     except Exception as exc:
         raise VerificationError("invalid_ss58", "Hotkey address is invalid") from exc
 

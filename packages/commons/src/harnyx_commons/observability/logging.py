@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 import traceback
 import types
@@ -13,7 +14,6 @@ from dataclasses import asdict, is_dataclass
 from logging.config import dictConfig
 from typing import Any
 
-from google.cloud import logging as gcp_logging
 from opentelemetry import baggage, trace
 
 
@@ -315,6 +315,7 @@ def _cloud_logging_handler(
 ) -> dict[str, Any]:
     logger = logging.getLogger("harnyx_commons.observability.logging")
     start = time.monotonic()
+    from google.cloud import logging as gcp_logging
     from google.cloud.logging_v2.resource import Resource
 
     from harnyx_commons.gcp.credentials import service_account_credentials_from_b64
@@ -428,6 +429,9 @@ def _sanitize_for_json(value: Any, depth: int = 10, max_items: int = 200) -> Any
 
 def shutdown_logging() -> None:
     """Flush/close CloudLoggingHandler instances proactively."""
+
+    if "google.cloud.logging_v2.handlers.handlers" not in sys.modules:
+        return
 
     try:
         from google.cloud.logging_v2.handlers.handlers import CloudLoggingHandler

@@ -110,7 +110,7 @@ def test_build_cached_llm_provider_resolver_caches_by_provider_name(
 
     monkeypatch.setattr(provider_factory, "BedrockLlmProvider", _FakeBedrockProvider)
     monkeypatch.setattr(provider_factory, "ChutesLlmProvider", _FakeChutesProvider)
-    monkeypatch.setattr(provider_factory, "VertexLlmProvider", _FakeVertexProvider)
+    monkeypatch.setattr(provider_factory, "_load_vertex_llm_provider", lambda: _FakeVertexProvider)
     monkeypatch.setattr(provider_factory, "LlmProviderAdapter", _FakeAdapter)
 
     resolver = provider_factory.build_cached_llm_provider_resolver(

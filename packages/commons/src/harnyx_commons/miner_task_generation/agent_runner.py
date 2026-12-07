@@ -18,7 +18,6 @@ import httpx
 import httpx2
 from agents.exceptions import ModelBehaviorError
 from google.auth import exceptions as google_auth_errors
-from google.genai import errors as google_errors
 from openai import APIConnectionError, APIStatusError
 from pydantic import ValidationError
 
@@ -286,7 +285,8 @@ def transient_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, APIStatusError):
         return exc.status_code in {408, 409, 429} or exc.status_code >= 500
-    if isinstance(exc, google_errors.APIError):
+    google_errors = sys.modules.get("google.genai.errors")
+    if google_errors is not None and isinstance(exc, google_errors.APIError):
         return exc.code in {408, 409, 429} or exc.code >= 500
     return False
 

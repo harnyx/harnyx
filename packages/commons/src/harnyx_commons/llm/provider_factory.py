@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Set
+from typing import Any
 
 from pydantic import SecretStr
 
@@ -33,7 +34,6 @@ from harnyx_commons.llm.providers.cloudflare import (
 from harnyx_commons.llm.providers.openai_compatible import OpenAiCompatibleLlmProvider
 from harnyx_commons.llm.providers.openrouter import OpenRouterLlmProvider
 from harnyx_commons.llm.providers.saygm import SayGmLlmProvider
-from harnyx_commons.llm.providers.vertex.provider import VertexLlmProvider
 from harnyx_commons.llm.routing import LlmRouteSurface, RoutedLlmProvider
 from harnyx_commons.llm.tool_models import MinerSelectedLlmProviderName, parse_miner_selected_llm_provider
 
@@ -265,9 +265,10 @@ def _build_provider(
         )
 
     if provider_name == "vertex":
+        vertex_provider_cls = _load_vertex_llm_provider()
         return LlmProviderAdapter(
             provider_name=provider_name,
-            delegate=VertexLlmProvider(
+            delegate=vertex_provider_cls(
                 project=vertex_settings.gcp_project_id,
                 location=vertex_settings.gcp_location,
                 timeout=vertex_settings.vertex_timeout_seconds,
@@ -277,6 +278,12 @@ def _build_provider(
         )
 
     raise ValueError(f"unsupported llm provider: {provider_name}")
+
+
+def _load_vertex_llm_provider() -> type[Any]:
+    from harnyx_commons.llm.providers.vertex.provider import VertexLlmProvider
+
+    return VertexLlmProvider
 
 
 def _parse_registry_route_target(raw: str | None) -> str:
