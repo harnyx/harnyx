@@ -1,6 +1,6 @@
 [project]
 name = "harnyx-validator"
-version = "20261207.post17"
+version = "20261208.post0"
 description = "Validator runtime for the Harnyx Subnet."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
