@@ -57,6 +57,11 @@ OCTEN_SEARCH_PREMIER_COST_USD = 0.00375
 OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD = 0.0005
 OCTEN_EXTRACT_STANDARD_URL_COST_USD = 0.001
 OCTEN_EXTRACT_ADVANCED_URL_COST_USD = 0.0025
+# Epochal Pay-As-You-Go API rates, verified 2026-12-08: https://docs.epochal.com/docs/get-started/pricing.md
+EPOCHAL_SEARCH_BASE_RESULTS = 10
+EPOCHAL_SEARCH_BASE_COST_USD = 0.005
+EPOCHAL_SEARCH_ADDITIONAL_RESULT_COST_USD = 0.001
+EPOCHAL_FETCH_URL_COST_USD = 0.001
 VERTEX_GROUNDED_PER_1K = 35.0
 VERTEX_GEMINI3_GROUNDED_PER_1K = 14.0
 VERTEX_CLAUDE_WEB_SEARCH_PER_1K = 10.0
@@ -497,8 +502,27 @@ def price_octen_extract(*, standard_urls: int = 0, advanced_urls: int = 0) -> fl
     )
 
 
+def price_epochal_search(*, billable_results: int) -> float:
+    """Return PAYG USD cost for one successful (HTTP 2xx) Epochal Live Search request."""
+    if billable_results < 0:
+        raise ValueError("billable_results must be non-negative")
+    extra_results = max(0, billable_results - EPOCHAL_SEARCH_BASE_RESULTS)
+    return EPOCHAL_SEARCH_BASE_COST_USD + (float(extra_results) * EPOCHAL_SEARCH_ADDITIONAL_RESULT_COST_USD)
+
+
+def price_epochal_fetch(*, url_count: int = 1) -> float:
+    """Return PAYG USD cost for one successful (HTTP 2xx) Epochal Live Fetch request."""
+    if url_count < 0:
+        raise ValueError("url_count must be non-negative")
+    return float(url_count) * EPOCHAL_FETCH_URL_COST_USD
+
+
 __all__ = [
     "DEEPSEEK_SEARCH_USD_PER_SUCCESSFUL_REQUEST",
+    "EPOCHAL_FETCH_URL_COST_USD",
+    "EPOCHAL_SEARCH_ADDITIONAL_RESULT_COST_USD",
+    "EPOCHAL_SEARCH_BASE_COST_USD",
+    "EPOCHAL_SEARCH_BASE_RESULTS",
     "OCTEN_EXTRACT_ADVANCED_URL_COST_USD",
     "OCTEN_EXTRACT_STANDARD_URL_COST_USD",
     "OCTEN_SEARCH_FAST_COST_USD",
@@ -516,6 +540,8 @@ __all__ = [
     "generation_usage_cost_breakdown",
     "grounded_cost_usd",
     "lookup_pricing",
+    "price_epochal_fetch",
+    "price_epochal_search",
     "price_llm",
     "price_miner_llm",
     "price_octen_extract",

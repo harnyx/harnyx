@@ -512,3 +512,97 @@ async def test_octen_search_and_fetch_settle_provider_returned_payg_cost_and_rej
     assert fetch_out.actual_cost_provider == "octen"
     assert fetch_out.actual_cost_usd == pytest.approx(0.0025)
     assert fetch_out.actual_cost_evidence["settlement_source"] == "provider_returned"
+
+
+async def test_epochal_search_and_fetch_settle_payg_cost_and_preserve_billed_fetch_error() -> None:
+    from harnyx_commons.errors import ToolProviderError
+
+    class _EpochalProvider:
+        async def search_web(self, request: SearchWebSearchRequest) -> SearchProviderResult[SearchWebSearchResponse]:
+            assert request.provider == "epochal"
+            return SearchProviderResult(
+                response=SearchWebSearchResponse(
+                    data=[SearchWebResult(link="https://epochal.com", snippet="snippet")]
+                ),
+                billing=ProviderBillingMetadata(
+                    actual_cost_provider="epochal",
+                    actual_cost_usd=0.005,
+                    source="response_body",
+                    provider_request_id="epochal-req-1",
+                    usage_count=1,
+                    service="search",
+                    currency="USD",
+                ),
+            )
+
+        async def fetch_page(self, request: FetchPageRequest) -> SearchProviderResult[FetchPageResponse]:
+            assert request.provider == "epochal"
+            if request.url.endswith("/missing"):
+                raise ToolProviderError(
+                    "tool provider failed",
+                    provider="epochal",
+                    http_status=404,
+                    billing=ProviderBillingMetadata(
+                        actual_cost_provider="epochal",
+                        actual_cost_usd=0.001,
+                        source="response_body",
+                        provider_request_id="epochal-req-err",
+                        usage_count=1,
+                        service="fetch",
+                        currency="USD",
+                    ),
+                )
+            return SearchProviderResult(
+                response=FetchPageResponse(data=[FetchPageResult(url=request.url, content="clean markdown")]),
+                billing=ProviderBillingMetadata(
+                    actual_cost_provider="epochal",
+                    actual_cost_usd=0.001,
+                    source="response_body",
+                    provider_request_id="epochal-req-2",
+                    usage_count=1,
+                    service="fetch",
+                    currency="USD",
+                ),
+            )
+
+        async def aclose(self) -> None:
+            pass
+
+    provider = _EpochalProvider()
+    invoker = RuntimeToolInvoker(
+        InMemoryReceiptLog(),
+        web_search_client=provider,
+        web_search_provider_name="epochal",
+        fetch_page_client=provider,
+        fetch_page_provider_name="epochal",
+        platform_fetch_page_provider_resolver=lambda _provider, _context: provider,
+    )
+
+    search_out = await invoker.invoke(
+        "search_web",
+        args=(),
+        kwargs={"provider": "epochal", "search_queries": ["harnyx"]},
+    )
+    assert search_out.actual_cost_provider == "epochal"
+    assert search_out.actual_cost_usd == pytest.approx(0.005)
+    assert search_out.actual_cost_evidence["settlement_source"] == "provider_returned"
+
+    fetch_out = await invoker.invoke(
+        "fetch_page",
+        args=(),
+        kwargs={"provider": "epochal", "url": "https://epochal.com/"},
+    )
+    assert fetch_out.actual_cost_provider == "epochal"
+    assert fetch_out.actual_cost_usd == pytest.approx(0.001)
+    assert fetch_out.actual_cost_evidence["settlement_source"] == "provider_returned"
+
+    with pytest.raises(ToolProviderError) as err:
+        await invoker.invoke(
+            "fetch_page",
+            args=(),
+            kwargs={"provider": "epochal", "url": "https://epochal.com/missing"},
+            context=_context(ProviderCredentialSource.PLATFORM),
+        )
+    assert err.value.billing is not None
+    assert err.value.billing.actual_cost_provider == "epochal"
+    assert err.value.billing.actual_cost_usd == pytest.approx(0.001)

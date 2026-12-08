@@ -90,29 +90,45 @@ class JsonSearchProviderClient:
         self._logger = logging.getLogger(f"harnyx_commons.tools.{provider}.calls")
 
     async def post_json(
-        self, path: str, payload: Mapping[str, object], *, requested_timeout: float | None
+        self,
+        path: str,
+        payload: Mapping[str, object],
+        *,
+        requested_timeout: float | None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         timeout = platform_tool_proxy_effective_provider_timeout_seconds(self._timeout, requested_timeout)
         if self._semaphore is None:
-            return await self._post_with_retries(path, payload, timeout=timeout, wait_ms=0.0)
+            return await self._post_with_retries(
+                path, payload, timeout=timeout, wait_ms=0.0, extra_headers=extra_headers
+            )
         started = time.perf_counter()
         async with self._semaphore:
             wait_ms = (time.perf_counter() - started) * 1000
-            return await self._post_with_retries(path, payload, timeout=timeout, wait_ms=wait_ms)
+            return await self._post_with_retries(
+                path, payload, timeout=timeout, wait_ms=wait_ms, extra_headers=extra_headers
+            )
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
 
     async def _post_with_retries(
-        self, path: str, payload: Mapping[str, object], *, timeout: float, wait_ms: float
+        self,
+        path: str,
+        payload: Mapping[str, object],
+        *,
+        timeout: float,
+        wait_ms: float,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         reasons: list[str] = []
         started = time.perf_counter()
+        headers = {**self._headers, **extra_headers} if extra_headers else self._headers
         for attempt in range(self._retry_policy.attempts):
             try:
                 async with self._client.stream(
-                    "POST", path, headers=self._headers, json=dict(payload), timeout=timeout
+                    "POST", path, headers=headers, json=dict(payload), timeout=timeout
                 ) as response:
                     body = await read_search_response(
                         response, provider=self._provider, max_response_bytes=self._max_response_bytes

@@ -365,3 +365,39 @@ def test_octen_is_miner_byok_only_and_isolated_from_operator_settings(monkeypatc
     assert captured[0]["include_payloads_in_logs"] is False
     assert captured[1]["base_url"] == "https://api.octen.ai"
     assert captured[1]["max_response_bytes"] == 8192
+
+
+def test_epochal_is_miner_byok_only_and_isolated_from_operator_settings(monkeypatch):
+    registry = invocation_clients.CachedWebSearchProviderRegistry(llm_settings=LlmSettings())
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as web_exc:
+        registry.resolve_web("epochal")
+    assert web_exc.value.provider == "epochal"
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as fetch_exc:
+        registry.resolve_fetch("epochal")
+    assert fetch_exc.value.provider == "epochal"
+    with pytest.raises(invocation_clients.ProviderCredentialUnavailableError) as build_exc:
+        invocation_clients.build_web_search_provider_for_name(LlmSettings(), "epochal")
+    assert build_exc.value.provider == "epochal"
+
+    captured = []
+    monkeypatch.setattr(invocation_clients, "EpochalClient", lambda **kwargs: captured.append(kwargs) or object())
+    proxy_arn = "arn:aws:lambda:us-west-2:606639739431:function:harnyx-prod-epochal-proxy"
+    proxy_settings = LlmSettings(EPOCHAL_PROXY_LAMBDA_ARN=proxy_arn)
+    invocation_clients.build_miner_paid_web_search_provider(
+        provider="epochal", api_key="miner-epochal-key", llm_settings=proxy_settings,
+        timeout=15, max_response_bytes=4096, include_payloads_in_logs=False,
+    )
+    invocation_clients.build_miner_paid_fetch_page_provider(
+        provider="epochal", api_key="miner-epochal-key", llm_settings=LlmSettings(),
+        timeout=20, max_response_bytes=8192, include_payloads_in_logs=False,
+    )
+    assert len(captured) == 2
+    assert captured[0]["base_url"] == "https://api.epochal.com"
+    assert captured[0]["api_key"] == "miner-epochal-key"
+    assert captured[0]["max_concurrent"] is None
+    assert captured[0]["max_response_bytes"] == 4096
+    assert captured[0]["include_payloads_in_logs"] is False
+    assert captured[0]["proxy_lambda_arn"] == proxy_arn
+    assert captured[1]["base_url"] == "https://api.epochal.com"
+    assert captured[1]["max_response_bytes"] == 8192
+    assert captured[1]["proxy_lambda_arn"] is None

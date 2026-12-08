@@ -6,6 +6,9 @@ from pydantic import ValidationError
 from harnyx_miner_sdk.tools.search_models import FetchPageRequest, SearchWebSearchRequest
 from harnyx_miner_sdk.tools.search_provider_extra import (
     DeepSeekSearchExtra,
+    EpochalFetchExtra,
+    EpochalLocation,
+    EpochalSearchExtra,
     ExaSearchExtra,
     FirecrawlFetchExtra,
     FirecrawlSearchExtra,
@@ -420,3 +423,128 @@ def test_octen_fetch_accepts_optional_extract_options_and_enforces_url_limit() -
 
     with pytest.raises(ValidationError, match="2048"):
         FetchPageRequest.model_validate({"provider": "octen", "url": "https://octen.ai/" + ("a" * 2040)})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"provider": "epochal", "search_queries": ["x" * 1001]},
+        {"provider": "epochal", "search_queries": ["harnyx"], "num": 21},
+        {"provider": "epochal", "search_queries": ["harnyx"], "provider_extra": {"limit": 5}},
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"domains": ["example.com"], "exclude_domains": ["example.com"]},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"domains": [f"d{i}.example.com" for i in range(201)]},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"languages": ["e"]},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"location": "USA"},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {
+                "published_after": "2026-06-01T00:00:00Z",
+                "published_before": "2026-06-01T00:00:00Z",
+            },
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_after": "2026-06-01T00:00:00"},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_before": "2026-06-02T00:00:00"},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {
+                "published_after": "2026-06-01T00:00:00",
+                "published_before": "2026-06-02T00:00:00Z",
+            },
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {
+                "published_after": "2026-06-01T00:00:00Z",
+                "published_before": "2026-06-02T00:00:00",
+            },
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_after": 1700000000},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_before": 1700000000.5},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_after": "1700000000"},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"published_after": "2026-06-01"},
+        },
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "provider_extra": {"categories": ["invalid_category"]},
+        },
+    ],
+)
+def test_epochal_search_validates_limits_and_extra_fields(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SearchWebSearchRequest.model_validate(payload)
+
+
+def test_epochal_search_and_fetch_accept_valid_extras() -> None:
+    search_req = SearchWebSearchRequest.model_validate(
+        {
+            "provider": "epochal",
+            "search_queries": ["harnyx"],
+            "num": 15,
+            "provider_extra": {
+                "domains": ["example.com"],
+                "languages": ["en", "pt-BR"],
+                "location": {"country": "US", "latitude": 37.7749, "longitude": -122.4194},
+                "categories": ["news", "publications"],
+                "include_text": True,
+            },
+        }
+    )
+    assert isinstance(search_req.provider_extra, EpochalSearchExtra)
+    assert isinstance(search_req.provider_extra.location, EpochalLocation)
+
+    fetch_req = FetchPageRequest.model_validate(
+        {
+            "provider": "epochal",
+            "url": "https://example.com/page",
+            "provider_extra": {"max_characters": 4000, "max_age": 3600},
+        }
+    )
+    assert isinstance(fetch_req.provider_extra, EpochalFetchExtra)
+    assert fetch_req.provider_extra.max_age == 3600
+    assert fetch_req.provider_extra.to_provider_payload() == {"max_characters": 4000}
+
+    with pytest.raises(ValidationError):
+        FetchPageRequest.model_validate({"provider": "epochal", "url": "not-a-url"})

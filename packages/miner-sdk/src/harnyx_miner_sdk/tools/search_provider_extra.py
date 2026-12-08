@@ -277,13 +277,100 @@ class OctenFetchExtra(_SearchExtra):
     timeout: int | None = Field(default=None, ge=1, le=60)
 
 
+EpochalSearchCategory = Literal[
+    "news", "finance", "legal", "publications", "companies", "people", "maps"
+]
+
+
+class EpochalLocation(_SearchExtra):
+    country: str | None = Field(default=None, min_length=2, max_length=2)
+    latitude: float = Field(ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float = Field(ge=-180.0, le=180.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_country_code(self) -> EpochalLocation:
+        if self.country is not None and (not self.country.isascii() or not self.country.isalpha()):
+            raise ValueError("Epochal location country must be a two-letter ISO country code")
+        return self
+
+
+class EpochalSearchExtra(_SearchExtra):
+    domains: tuple[str, ...] | None = None
+    exclude_domains: tuple[str, ...] | None = None
+    languages: tuple[str, ...] | None = Field(default=None, max_length=8)
+    location: str | EpochalLocation | None = None
+    published_after: datetime | None = None
+    published_before: datetime | None = None
+    categories: tuple[EpochalSearchCategory, ...] | None = None
+    include_text: bool | None = None
+
+    @field_validator("published_after", "published_before", mode="before")
+    @classmethod
+    def _require_rfc3339_timestamp(cls, value: object) -> object:
+        if value is None or isinstance(value, datetime):
+            return value
+        if not isinstance(value, str):
+            raise ValueError("Epochal published timestamps must be timezone-aware RFC 3339 strings")
+        text = value.strip()
+        if not text or ("T" not in text and "t" not in text and " " not in text):
+            raise ValueError("Epochal published timestamps must be timezone-aware RFC 3339 strings")
+        return text
+
+    @model_validator(mode="after")
+    def _validate_epochal_search_extra(self) -> EpochalSearchExtra:
+        domains = self.domains or ()
+        exclude_domains = self.exclude_domains or ()
+        if len(domains) + len(exclude_domains) > 200:
+            raise ValueError("Epochal domains and exclude_domains cannot exceed 200 entries combined")
+        for entry in (*domains, *exclude_domains):
+            if not entry.strip() or len(entry) > 2048:
+                raise ValueError("Epochal domain entries must be 1 to 2048 characters")
+        if set(domains) & set(exclude_domains):
+            raise ValueError("Epochal domains and exclude_domains must not overlap")
+        if self.languages is not None:
+            for tag in self.languages:
+                if len(tag) < 2 or len(tag) > 35:
+                    raise ValueError("Epochal language tags must be 2 to 35 characters")
+        if isinstance(self.location, str) and (
+            len(self.location) != 2 or not self.location.isascii() or not self.location.isalpha()
+        ):
+            raise ValueError("Epochal location string must be a two-letter ISO country code")
+        if self.published_after is not None and (
+            self.published_after.tzinfo is None or self.published_after.utcoffset() is None
+        ):
+            raise ValueError("Epochal published_after must be a timezone-aware RFC 3339 timestamp")
+        if self.published_before is not None and (
+            self.published_before.tzinfo is None or self.published_before.utcoffset() is None
+        ):
+            raise ValueError("Epochal published_before must be a timezone-aware RFC 3339 timestamp")
+        if (
+            self.published_after is not None
+            and self.published_before is not None
+            and self.published_before <= self.published_after
+        ):
+            raise ValueError("Epochal published_before must be later than published_after")
+        return self
+
+
+class EpochalFetchExtra(_SearchExtra):
+    max_characters: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_age: int | None = Field(default=None, ge=0)
+
+    def to_provider_payload(self) -> dict[str, Any]:
+        payload = super().to_provider_payload()
+        payload.pop("max_age", None)
+        return payload
+
+
 SearchWebProviderExtra: TypeAlias = (
     DeepSeekSearchExtra | DeSearchSearchExtra | ParallelSearchExtra
     | FirecrawlSearchExtra | ExaSearchExtra | TavilySearchExtra | OctenSearchExtra
+    | EpochalSearchExtra
 )
 FetchPageProviderExtra: TypeAlias = (
     DeepSeekFetchExtra | DeSearchFetchExtra | ParallelFetchExtra | FirecrawlFetchExtra
     | ExaFetchExtra | TavilyFetchExtra | ExpandFetchExtra | OctenFetchExtra
+    | EpochalFetchExtra
 )
 
 _SEARCH_MODELS = {
@@ -294,6 +381,7 @@ _SEARCH_MODELS = {
     "exa": TypeAdapter(ExaSearchExtra),
     "tavily": TypeAdapter(TavilySearchExtra),
     "octen": TypeAdapter(OctenSearchExtra),
+    "epochal": TypeAdapter(EpochalSearchExtra),
 }
 _FETCH_MODELS = {
     "deepseek": TypeAdapter(DeepSeekFetchExtra),
@@ -304,6 +392,7 @@ _FETCH_MODELS = {
     "exa": TypeAdapter(ExaFetchExtra),
     "tavily": TypeAdapter(TavilyFetchExtra),
     "octen": TypeAdapter(OctenFetchExtra),
+    "epochal": TypeAdapter(EpochalFetchExtra),
 }
 
 
@@ -322,6 +411,7 @@ def validate_search_provider_extra(
 
 __all__ = [
     "DeepSeekSearchExtra", "DeepSeekFetchExtra",
+    "EpochalFetchExtra", "EpochalLocation", "EpochalSearchCategory", "EpochalSearchExtra",
     "ExpandFetchExtra", "DeSearchFetchExtra", "DeSearchSearchExtra", "ExaFetchExtra", "ExaSearchExtra",
     "FetchPageProviderExtra", "FirecrawlFetchExtra", "FirecrawlSearchExtra",
     "OctenFetchExtra", "OctenFullContentOptions", "OctenHighlightOptions", "OctenLanguage",

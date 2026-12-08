@@ -896,7 +896,7 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
                         and error_payload["billing"].get("actual_cost_provider") != "openrouter"
                         else _OpenRouterProxyBilling.model_validate(error_payload["billing"])
                         if tool in RECOVERABLE_INFERENCE_TOOLS
-                        else _ZeroCostSearchProxyBilling.model_validate(error_payload["billing"])
+                        else _SearchProxyErrorBilling.model_validate(error_payload["billing"])
                     )
                     billing = (
                         parsed_billing.to_billing()
@@ -1359,11 +1359,17 @@ class _DecisionProxyBilling(BaseModel):
     usage: DecisionUsage | None = None
 
 
-class _ZeroCostSearchProxyBilling(BaseModel):
+class _SearchProxyErrorBilling(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    actual_cost_usd: float = Field(ge=0, le=0, allow_inf_nan=False)
-    actual_cost_provider: Literal["deepseek", "octen"]
+    actual_cost_usd: float = Field(ge=0, allow_inf_nan=False)
+    actual_cost_provider: Literal["deepseek", "octen", "epochal"]
     usage: None = None
+
+    @model_validator(mode="after")
+    def _validate_provider_cost_bounds(self) -> _SearchProxyErrorBilling:
+        if self.actual_cost_provider in {"deepseek", "octen"} and self.actual_cost_usd != 0:
+            raise ValueError(f"{self.actual_cost_provider} failure billing must be zero-cost")
+        return self
 
 
 class _OpenRouterProxyBilling(BaseModel):

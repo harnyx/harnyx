@@ -2171,6 +2171,48 @@ async def test_deepseek_proxy_rejection_preserves_strict_zero_cost(provider, too
 
 
 @pytest.mark.anyio("asyncio")
+@pytest.mark.parametrize("cost", [0.001, 0.0, -0.001, "0.001", True])
+async def test_epochal_fetch_proxy_rejection_preserves_non_negative_billed_cost(cost):
+    from pydantic import ValidationError
+
+    client = AsyncPlatformToolProxyPlatformClient(
+        base_url="https://mock.local",
+        hotkey=_keypair(),
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                502,
+                json={
+                    "error_code": "provider_failed",
+                    "message": "rejected",
+                    "billing": {"actual_cost_usd": cost, "actual_cost_provider": "epochal"},
+                },
+            )
+        ),
+    )
+    try:
+        expected_error = PlatformToolProxyProviderError if type(cost) is float and cost >= 0 else ValidationError
+        with pytest.raises(expected_error) as error:
+            await client.execute_platform_tool_proxy_tool(
+                token=uuid4().hex,
+                uid=7,
+                artifact_id=uuid4(),
+                task_id=uuid4(),
+                validator_session_id=uuid4(),
+                attempt_number=1,
+                receipt_id=str(uuid4()),
+                tool="fetch_page",
+                args=(),
+                kwargs={"provider": "epochal"},
+                transport_timeout_seconds=11.0,
+            )
+        if expected_error is PlatformToolProxyProviderError:
+            assert error.value.billing.actual_cost_usd == cost
+            assert error.value.billing.actual_cost_provider == "epochal"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio("asyncio")
 @pytest.mark.parametrize("reference,actual", [(0.008, 0.004), (None, 0.004), (None, None)])
 @pytest.mark.parametrize("usage_in_evidence", [False, True])
 async def test_openrouter_chat_failure_transports_reference_and_observed_charge(

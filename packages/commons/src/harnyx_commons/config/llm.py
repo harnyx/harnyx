@@ -138,7 +138,7 @@ class OpenAiCompatibleEndpointConfig(BaseModel):
 
 _OPENAI_COMPATIBLE_ENDPOINTS_ADAPTER = TypeAdapter(list[OpenAiCompatibleEndpointConfig])
 
-SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen"]
+SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen", "epochal"]
 SEARCH_PROVIDER_NAMES: tuple[SearchProviderName, ...] = (
     "desearch",
     "parallel",
@@ -147,6 +147,7 @@ SEARCH_PROVIDER_NAMES: tuple[SearchProviderName, ...] = (
     "tavily",
     "deepseek",
     "octen",
+    "epochal",
 )
 AiSearchProviderName = Literal["desearch", "parallel"]
 FETCH_PROVIDER_NAMES: tuple[FetchProviderName, ...] = (*SEARCH_PROVIDER_NAMES, "expand")
@@ -335,6 +336,7 @@ class LlmSettings(BaseSettings):
     tavily_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""), alias="TAVILY_API_KEY")
     expand_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""), alias="EXPAND_API_KEY")
     parallel_base_url: str = Field(default="https://api.parallel.ai", alias="PARALLEL_BASE_URL")
+    epochal_proxy_lambda_arn: str | None = Field(default=None, alias="EPOCHAL_PROXY_LAMBDA_ARN")
 
     chutes_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""), alias="CHUTES_API_KEY")
 
@@ -357,6 +359,23 @@ class LlmSettings(BaseSettings):
         if value is not None and len(set(value)) != len(value):
             raise ValueError("fallback model ids must be unique")
         return value
+
+    @field_validator("epochal_proxy_lambda_arn", mode="before")
+    @classmethod
+    def _validate_epochal_proxy_lambda_arn(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("EPOCHAL_PROXY_LAMBDA_ARN must be a string")
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if not re.match(
+            r"^arn:aws[a-z-]*:lambda:[a-z0-9-]+:\d{12}:function:[^\s:]+(?::[^\s:]+)?$",
+            normalized,
+        ):
+            raise ValueError("EPOCHAL_PROXY_LAMBDA_ARN must be a valid AWS Lambda function ARN")
+        return normalized
 
     @field_validator("desearch_api_key", mode="before")
     @classmethod

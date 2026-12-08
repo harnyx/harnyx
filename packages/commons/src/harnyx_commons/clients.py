@@ -54,6 +54,12 @@ class OctenDefaults:
 
 
 @dataclass(frozen=True, slots=True)
+class EpochalDefaults:
+    base_url: str = "https://api.epochal.com"
+    timeout_seconds: float = 60.0
+
+
+@dataclass(frozen=True, slots=True)
 class ChutesDefaults:
     base_url: str = "https://llm.chutes.ai"
     timeout_seconds: float = 300.0
@@ -73,6 +79,7 @@ TAVILY = TavilyDefaults()
 DEEPSEEK = DeepSeekDefaults()
 EXPAND = ExpandDefaults()
 OCTEN = OctenDefaults()
+EPOCHAL = EpochalDefaults()
 CHUTES = ChutesDefaults()
 PLATFORM = PlatformDefaults()
 
@@ -81,6 +88,8 @@ __all__ = [
     "DESEARCH",
     "DEEPSEEK",
     "DeepSeekDefaults",
+    "EPOCHAL",
+    "EpochalDefaults",
     "FIRECRAWL",
     "EXA",
     "EXPAND",

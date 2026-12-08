@@ -25,10 +25,11 @@ from harnyx_miner_sdk.tools.search_provider_extra import (
 )
 from harnyx_miner_sdk.tools.types import ToolInvocationTimeout
 
-SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen"]
+SearchProviderName = Literal["desearch", "parallel", "firecrawl", "exa", "tavily", "deepseek", "octen", "epochal"]
 FetchProviderName = Literal[SearchProviderName, "expand"]
 AiSearchProviderName = Literal["desearch", "parallel"]
 _DEEPSEEK_FETCH_URL = TypeAdapter(Annotated[AnyHttpUrl, UrlConstraints(max_length=8192)])
+_EPOCHAL_FETCH_URL = TypeAdapter(AnyHttpUrl)
 
 
 class SearchWebSearchRequest(BaseModel):
@@ -96,6 +97,14 @@ class SearchWebSearchRequest(BaseModel):
                 raise ValueError("Octen search query must not exceed 500 characters")
             if self.num is not None and self.num > 100:
                 raise ValueError("Octen search num must not exceed 100")
+        if self.provider == "epochal":
+            query = self.search_queries[0] if len(self.search_queries) == 1 else " OR ".join(
+                f"({term})" for term in self.search_queries
+            )
+            if len(query) > 1000:
+                raise ValueError("Epochal search query must not exceed 1000 characters")
+            if self.num is not None and self.num > 20:
+                raise ValueError("Epochal search num must not exceed 20")
         return self
 
     def to_query_params(self) -> dict[str, Any]:
@@ -290,6 +299,11 @@ class FetchPageRequest(BaseModel):
                 )
         if self.provider == "octen" and len(self.url) > 2048:
             raise ValueError("Octen fetch URL must not exceed 2048 characters")
+        if self.provider == "epochal":
+            _EPOCHAL_FETCH_URL.validate_python(self.url)
+            parsed = urlsplit(self.url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("Epochal fetch requires an HTTP(S) URL with a host")
         return self
 
     @model_validator(mode="before")
