@@ -59,9 +59,19 @@ def test_tool_model_thinking_capabilities_share_the_canonical_model_owner() -> N
     assert model_thinking_capability("openai/gpt-oss-120b", provider_name="openrouter") is None
 
 
-def test_benchmark_model_thinking_capability_does_not_expand_tool_authorization() -> None:
-    model = "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"
-
+@pytest.mark.parametrize(
+    "model",
+    (
+        "deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4-Pro-0813",
+        "google/gemma-4-26B-A4B-it-TEE",
+        "Qwen/Qwen4-35B-A3B-TEE",
+        "Qwen/Qwen4-Max",
+        "zai-org/GLM-5.3",
+    ),
+)
+def test_benchmark_model_thinking_capability_does_not_expand_tool_authorization(model: str) -> None:
     assert model not in ALLOWED_TOOL_MODELS
     assert model not in MINER_SELECTED_LLM_PROVIDER_MODELS["chutes"]
     with pytest.raises(ValueError, match="not allowed for validator tools"):

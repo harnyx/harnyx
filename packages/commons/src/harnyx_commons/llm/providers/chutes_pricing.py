@@ -16,11 +16,22 @@ _DEFAULT_TTL_SECONDS = 3600.0
 
 CHUTES_STATIC_PRICING: Mapping[str, ModelPricing] = {
     **MINER_TOOL_LLM_PRICING[CHUTES_PROVIDER],
+    # Live Chutes actual-cost overrides for judge models whose miner-budget reference rates differ.
+    "Qwen/Qwen3.8-27B-TEE": ModelPricing(0.034, 1.25, 0.0),
+    "zai-org/GLM-5.2-TEE": ModelPricing(1.25, 3.95, 0.0),
     "deepseek-ai/DeepSeek-V4-Flash-0731-TEE": STATIC_LLM_PRICING[
         "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"
     ],
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": STATIC_LLM_PRICING[
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    ],
+    "deepseek-ai/DeepSeek-V4-Pro-0813": STATIC_LLM_PRICING["deepseek-ai/DeepSeek-V4-Pro-0813"],
+    "google/gemma-4-26B-A4B-it-TEE": STATIC_LLM_PRICING["google/gemma-4-26B-A4B-it-TEE"],
+    "Qwen/Qwen4-35B-A3B-TEE": STATIC_LLM_PRICING["Qwen/Qwen4-35B-A3B-TEE"],
+    "Qwen/Qwen4-Max": STATIC_LLM_PRICING["Qwen/Qwen4-Max"],
     "moonshotai/Kimi-K3-TEE": STATIC_LLM_PRICING["moonshotai/Kimi-K3-TEE"],
     "zai-org/GLM-5.1-TEE": STATIC_LLM_PRICING["zai-org/GLM-5.1-TEE"],
+    "zai-org/GLM-5.3": STATIC_LLM_PRICING["zai-org/GLM-5.3"],
 }
 
 

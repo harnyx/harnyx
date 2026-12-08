@@ -156,15 +156,21 @@ _DIRECT_SCORING_LLM_MODEL = "google/gemma-4-31B-turbo-TEE"
 _SCORING_LLM_REASONING_EFFORT = "high"
 _DUPLICATION_DETECTION_MODEL_CHAIN = (
     "google/gemma-4-31B-turbo-TEE",
-    "deepseek-ai/DeepSeek-V4-Flash-0731-TEE",
+    "Qwen/Qwen4-35B-A3B-TEE",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "deepseek-ai/DeepSeek-V4-Pro-0813",
+    "zai-org/GLM-5.3",
     "zai-org/GLM-5.2-TEE",
+    "Qwen/Qwen4-Max",
     "moonshotai/Kimi-K3-TEE",
 )
 _DUPLICATION_DETECTION_LLM_MODEL = _DUPLICATION_DETECTION_MODEL_CHAIN[0]
 _DUPLICATION_DETECTION_FALLBACK_MODELS = _DUPLICATION_DETECTION_MODEL_CHAIN[1:]
 _SCORING_FALLBACK_MODELS = (
+    "google/gemma-4-26B-A4B-it-TEE",
+    "Qwen/Qwen3.8-27B-TEE",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "zai-org/GLM-5.2-TEE",
-    "zai-org/GLM-5.1-TEE",
     "moonshotai/Kimi-K3-TEE",
 )
 _SCORING_SLOT_CONFIG = ScoringSlotConfig(

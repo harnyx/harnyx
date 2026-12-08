@@ -91,12 +91,16 @@ def test_static_model_pricing_includes_validator_judge_models() -> None:
     assert price_static_llm_model("moonshotai/Kimi-K2.5-TEE", usage) == pytest.approx(0.01044)
     assert price_static_llm_model("moonshotai/Kimi-K2.6-TEE", usage) == pytest.approx(0.01816)
     assert price_static_llm_model("deepseek-ai/DeepSeek-V4-Flash-0731-TEE", usage) == pytest.approx(0.00154)
-    assert price_static_llm_model("moonshotai/Kimi-K3-TEE", usage) == pytest.approx(0.078)
+    assert price_static_llm_model("moonshotai/Kimi-K3-TEE", usage) == pytest.approx(0.04935)
 
 
 def test_chutes_static_pricing_uses_miner_advertised_rates_for_allowed_models() -> None:
+    actual_cost_overrides = {
+        "Qwen/Qwen3.8-27B-TEE": ModelPricing(0.034, 1.25, 0.0),
+        "zai-org/GLM-5.2-TEE": ModelPricing(1.25, 3.95, 0.0),
+    }
     for model, pricing in MINER_TOOL_LLM_PRICING[CHUTES_PROVIDER].items():
-        assert CHUTES_STATIC_PRICING[model] == pricing
+        assert CHUTES_STATIC_PRICING[model] == actual_cost_overrides.get(model, pricing)
 
 
 async def test_chutes_pricing_cache_falls_back_to_hard_coded_rates_when_model_missing() -> None:
@@ -123,12 +127,18 @@ async def test_chutes_pricing_cache_updated_empty_snapshot_uses_fallback_without
 async def test_new_chutes_models_settle_from_approved_static_rates() -> None:
     approved_rates = (
         ("deepseek-ai/DeepSeek-V4-Flash-0731-TEE", 0.14, 0.28),
-        ("moonshotai/Kimi-K3-TEE", 3.00, 15.00),
+        ("deepseek-ai/DeepSeek-V4.1-Flash-1017", 0.30, 1.20),
+        ("deepseek-ai/DeepSeek-V4-Pro-0813", 0.85, 2.65),
+        ("google/gemma-4-26B-A4B-it-TEE", 0.045, 0.165),
+        ("Qwen/Qwen4-35B-A3B-TEE", 0.039, 0.29),
+        ("Qwen/Qwen4-Max", 1.50, 4.50),
+        ("moonshotai/Kimi-K3-TEE", 1.85, 9.50),
         ("moonshotai/Kimi-K2.6-TEE", 0.66, 3.50),
-        ("zai-org/GLM-5.1-TEE", 0.98, 3.08),
-        ("zai-org/GLM-5.2-TEE", 1.40, 4.40),
+        ("zai-org/GLM-5.1-TEE", 0.85, 2.75),
+        ("zai-org/GLM-5.2-TEE", 1.25, 3.95),
+        ("zai-org/GLM-5.3", 1.225, 3.85),
         ("Qwen/Qwen3.5-397B-A17B-TEE", 0.45, 3.00),
-        ("Qwen/Qwen3.8-27B-TEE", 0.40, 3.00),
+        ("Qwen/Qwen3.8-27B-TEE", 0.034, 1.25),
     )
     usage = LlmUsage(prompt_tokens=1_000_000, completion_tokens=1_000_000, total_tokens=2_000_000)
 

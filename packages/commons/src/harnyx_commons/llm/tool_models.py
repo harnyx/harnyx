@@ -200,9 +200,21 @@ MODEL_THINKING_CAPABILITIES: Mapping[
     "deepseek-ai/DeepSeek-V4-Flash-0731-TEE": {
         "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
     },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
+    "deepseek-ai/DeepSeek-V4-Pro-0813": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
     "zai-org/GLM-5-TEE": {
         "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
         "vertex": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
+    "zai-org/GLM-5.3": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
+    "google/gemma-4-26B-A4B-it-TEE": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
     },
     "google/gemma-4-31B-turbo-TEE": {
         "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
@@ -213,6 +225,12 @@ MODEL_THINKING_CAPABILITIES: Mapping[
         "custom-openai-compatible": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
     },
     "Qwen/Qwen3.8-27B-TEE": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
+    "Qwen/Qwen4-35B-A3B-TEE": {
+        "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
+    },
+    "Qwen/Qwen4-Max": {
         "chutes": ModelThinkingCapability("chat_template_kwargs.enable_thinking"),
     },
 }

@@ -99,10 +99,16 @@ STATIC_LLM_PRICING: Mapping[str, ModelPricing] = {
     "openai/gpt-oss-20b-TEE": MODEL_PRICING["openai/gpt-oss-20b"],
     "openai/gpt-oss-120b-TEE": MODEL_PRICING["openai/gpt-oss-120b"],
     "deepseek-ai/DeepSeek-V4-Flash-0731-TEE": ModelPricing(0.14, 0.28, 0.0),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": ModelPricing(0.30, 1.20, 0.0),
+    "deepseek-ai/DeepSeek-V4-Pro-0813": ModelPricing(0.85, 2.65, 0.0),
+    "google/gemma-4-26B-A4B-it-TEE": ModelPricing(0.045, 0.165, 0.0),
+    "Qwen/Qwen4-35B-A3B-TEE": ModelPricing(0.039, 0.29, 0.0),
+    "Qwen/Qwen4-Max": ModelPricing(1.50, 4.50, 0.0),
     "moonshotai/Kimi-K2.5-TEE": ModelPricing(0.44, 2.00, 0.0),
     "moonshotai/Kimi-K2.6-TEE": ModelPricing(0.66, 3.50, 0.0),
-    "moonshotai/Kimi-K3-TEE": ModelPricing(3.00, 15.00, 0.0),
-    "zai-org/GLM-5.1-TEE": ModelPricing(0.98, 3.08, 0.0),
+    "moonshotai/Kimi-K3-TEE": ModelPricing(1.85, 9.50, 0.0),
+    "zai-org/GLM-5.1-TEE": ModelPricing(0.85, 2.75, 0.0),
+    "zai-org/GLM-5.3": ModelPricing(1.225, 3.85, 0.0),
 }
 
 MINER_TOOL_LLM_PRICING: Mapping[MinerSelectedLlmProviderName, Mapping[str, ModelPricing]] = {

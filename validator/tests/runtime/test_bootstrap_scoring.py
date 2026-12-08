@@ -797,13 +797,45 @@ def test_default_similarity_chain_rejects_incompatible_builtin_provider(provider
         bootstrap._resolve_similarity_judge_routes(settings)
 
 
-def test_default_similarity_chain_routes_gemma_and_deepseek_through_openrouter() -> None:
-    deepseek_model = "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"
+def test_default_similarity_chain_routes_gemma_through_openrouter_and_chutes_fallbacks() -> None:
     settings = Settings.model_construct(
         llm=LlmSettings.model_construct(
             similarity_llm_provider="chutes",
             similarity_llm_model_override=None,
             llm_model_provider_overrides_json=json.dumps(
+                {
+                    "duplication_detection": {
+                        "google/gemma-4-31B-turbo-TEE": "openrouter",
+                    }
+                }
+            ),
+        ),
+    )
+
+    routes = bootstrap._resolve_similarity_judge_routes(settings)
+
+    assert tuple((route.model, route.provider) for route in routes) == (
+        ("google/gemma-4-31B-turbo-TEE", "openrouter"),
+        ("Qwen/Qwen4-35B-A3B-TEE", "chutes"),
+        ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "chutes"),
+        ("deepseek-ai/DeepSeek-V4-Pro-0813", "chutes"),
+        ("zai-org/GLM-5.3", "chutes"),
+        ("zai-org/GLM-5.2-TEE", "chutes"),
+        ("Qwen/Qwen4-Max", "chutes"),
+        ("moonshotai/Kimi-K3-TEE", "chutes"),
+    )
+    assert bootstrap._similarity_request_extra_by_model(routes) == {}
+
+
+def test_explicit_similarity_override_preserves_deepseek_openrouter_ignored_providers() -> None:
+    deepseek_model = "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"
+    settings = Settings.model_construct(
+        llm=LlmSettings(
+            _env_file=None,
+            SIMILARITY_LLM_PROVIDER="chutes",
+            SIMILARITY_LLM_MODEL_OVERRIDE=None,
+            SIMILARITY_LLM_FALLBACK_MODELS_JSON=[deepseek_model],
+            LLM_MODEL_PROVIDER_OVERRIDES_JSON=json.dumps(
                 {
                     "duplication_detection": {
                         "google/gemma-4-31B-turbo-TEE": "openrouter",
@@ -819,8 +851,6 @@ def test_default_similarity_chain_routes_gemma_and_deepseek_through_openrouter()
     assert tuple((route.model, route.provider) for route in routes) == (
         ("google/gemma-4-31B-turbo-TEE", "openrouter"),
         (deepseek_model, "openrouter"),
-        ("zai-org/GLM-5.2-TEE", "chutes"),
-        ("moonshotai/Kimi-K3-TEE", "chutes"),
     )
     assert bootstrap._similarity_request_extra_by_model(routes) == {
         deepseek_model: {
@@ -838,6 +868,21 @@ def test_default_similarity_chain_routes_gemma_and_deepseek_through_openrouter()
             }
         }
     }
+
+
+def test_default_chutes_judge_models_have_static_pricing() -> None:
+    """Future failure: adding a Chutes judge fallback without static pricing causes JudgeUsageMetadataError."""
+    from harnyx_commons.llm.providers.chutes_pricing import CHUTES_STATIC_PRICING
+
+    scoring_models = {
+        model
+        for entry in bootstrap._SCORING_SLOT_CONFIG.entries
+        for model in (entry.model, *entry.fallback_models)
+    }
+    similarity_models = set(bootstrap._DUPLICATION_DETECTION_MODEL_CHAIN)
+
+    missing = sorted((scoring_models | similarity_models) - set(CHUTES_STATIC_PRICING))
+    assert missing == []
 
 
 def test_default_similarity_chain_rejects_openrouter_for_unsupported_builtin_model() -> None:
