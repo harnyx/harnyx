@@ -26,8 +26,7 @@ from harnyx_validator.infrastructure.tools.platform_client import PlatformClient
 
 logger = logging.getLogger("harnyx_validator.agent_artifact")
 
-_FETCH_RETRY_ATTEMPTS = 3
-_FETCH_INITIAL_BACKOFF_SECONDS = 0.25
+_FETCH_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 3.0, 7.0)
 _PLATFORM_AGENT_STAGING_LOCK = threading.Lock()
 
 
@@ -130,14 +129,13 @@ def _fetch_platform_artifact(
     artifact: ScriptArtifactSpec,
     platform_client: PlatformPort,
 ) -> bytes:
-    last_error: Exception | None = None
-    for attempt_number in range(1, _FETCH_RETRY_ATTEMPTS + 1):
+    total_attempts = len(_FETCH_RETRY_BACKOFF_SECONDS) + 1
+    for attempt_number in range(1, total_attempts + 1):
         try:
             return platform_client.fetch_artifact(batch_id, artifact.artifact_id)
         except Exception as exc:
-            last_error = exc
-            if _is_retryable_fetch_error(exc) and attempt_number < _FETCH_RETRY_ATTEMPTS:
-                backoff_seconds = _fetch_backoff_seconds(attempt_number)
+            if _is_retryable_fetch_error(exc) and attempt_number <= len(_FETCH_RETRY_BACKOFF_SECONDS):
+                backoff_seconds = _FETCH_RETRY_BACKOFF_SECONDS[attempt_number - 1]
                 logger.warning(
                     "Transient platform artifact fetch failed; retrying",
                     extra={
@@ -162,9 +160,7 @@ def _fetch_platform_artifact(
                 exception_type=type(exc).__name__,
             ) from exc
 
-    if last_error is None:
-        raise RuntimeError("artifact fetch retry loop exited without result")
-    raise last_error
+    raise RuntimeError("artifact fetch retry loop exited without result")
 
 
 def _is_retryable_fetch_error(exc: Exception) -> bool:
@@ -173,10 +169,6 @@ def _is_retryable_fetch_error(exc: Exception) -> bool:
             return False
         return 500 <= exc.status_code < 600
     return isinstance(exc, httpx.HTTPError)
-
-
-def _fetch_backoff_seconds(attempt_number: int) -> float:
-    return _FETCH_INITIAL_BACKOFF_SECONDS * (2 ** (attempt_number - 1))
 
 
 def _stage_platform_agent(

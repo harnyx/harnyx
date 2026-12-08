@@ -1851,6 +1851,51 @@ def test_get_champion_weights_retries_transient_connect_timeout() -> None:
         _assert_signed(request, keypair)
 
 
+def test_fetch_artifact_uses_extended_read_timeout() -> None:
+    batch_id = uuid4()
+    artifact_id = uuid4()
+    content = b"artifact"
+    keypair = _keypair()
+    seen_timeout: dict[str, float] | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_timeout
+        _assert_signed(request, keypair)
+        seen_timeout = request.extensions.get("timeout")
+        return _artifact_response(content)
+
+    client = HttpPlatformClient(
+        base_url="https://mock.local",
+        hotkey=keypair,
+        transport=httpx.MockTransport(handler),
+    )
+
+    fetched = client.fetch_artifact(batch_id, artifact_id)
+
+    assert fetched == content
+    assert seen_timeout == {
+        "connect": 10.0,
+        "read": 60.0,
+        "write": 10.0,
+        "pool": 10.0,
+    }
+
+    larger_client = HttpPlatformClient(
+        base_url="https://mock.local",
+        hotkey=keypair,
+        timeout_seconds=90.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert larger_client.fetch_artifact(batch_id, artifact_id) == content
+    assert seen_timeout == {
+        "connect": 90.0,
+        "read": 90.0,
+        "write": 90.0,
+        "pool": 90.0,
+    }
+
+
 def test_fetch_artifact_retries_transient_connect_timeout() -> None:
     batch_id = uuid4()
     artifact_id = uuid4()

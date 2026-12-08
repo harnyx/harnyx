@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from harnyx_commons.sandbox.agent_staging import MAX_AGENT_BYTES
@@ -20,14 +21,23 @@ from harnyx_validator.runtime.agent_artifact import (
 
 
 class _FlakyPlatformClient:
-    def __init__(self, *, failures_before_success: int, data: bytes) -> None:
+    def __init__(
+        self,
+        *,
+        failures_before_success: int,
+        data: bytes,
+        error_factory: type[Exception] | None = None,
+    ) -> None:
         self.failures_before_success = failures_before_success
         self.data = data
+        self.error_factory = error_factory
         self.calls = 0
 
     def fetch_artifact(self, _batch_id: UUID, _artifact_id: UUID) -> bytes:
         self.calls += 1
         if self.calls <= self.failures_before_success:
+            if self.error_factory is not None:
+                raise self.error_factory("transient fetch failure")
             raise PlatformClientError(status_code=500, message="platform returned 500 for GET /artifact")
         return self.data
 
@@ -72,9 +82,70 @@ def test_resolve_platform_agent_spec_retries_transient_fetch_failures(
     )
 
     assert client.calls == 3
-    assert sleeps == [0.25, 0.5]
+    assert sleeps == [1.0, 3.0]
     assert resolved.content_hash == content_hash
     assert resolved.host_path.exists()
+
+
+def test_resolve_platform_agent_spec_retries_read_timeout_with_expected_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"print('recovered')\n"
+    content_hash = hashlib.sha256(data).hexdigest()
+    artifact = _artifact(content_hash=content_hash, size_bytes=len(data))
+    client = _FlakyPlatformClient(
+        failures_before_success=3,
+        data=data,
+        error_factory=httpx.ReadTimeout,
+    )
+    batch_id = uuid4()
+    sleeps: list[float] = []
+    monkeypatch.setattr(agent_artifact_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    resolved = resolve_platform_agent_spec(
+        batch_id=batch_id,
+        artifact=artifact,
+        platform_client=client,
+        state_dir=tmp_path,
+        container_root="/sandbox/state",
+    )
+
+    assert client.calls == 4
+    assert sleeps == [1.0, 3.0, 7.0]
+    assert resolved.content_hash == content_hash
+    assert resolved.host_path.exists()
+
+
+def test_resolve_platform_agent_spec_raises_after_read_timeout_retries_exhausted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = b"print('never')\n"
+    content_hash = hashlib.sha256(data).hexdigest()
+    artifact = _artifact(content_hash=content_hash, size_bytes=len(data))
+    client = _FlakyPlatformClient(
+        failures_before_success=4,
+        data=data,
+        error_factory=httpx.ReadTimeout,
+    )
+    batch_id = uuid4()
+    sleeps: list[float] = []
+    monkeypatch.setattr(agent_artifact_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(ArtifactPreparationError, match="transient fetch failure") as exc_info:
+        resolve_platform_agent_spec(
+            batch_id=batch_id,
+            artifact=artifact,
+            platform_client=client,
+            state_dir=tmp_path,
+            container_root="/sandbox/state",
+        )
+
+    assert exc_info.value.error_code == "artifact_fetch_failed"
+    assert exc_info.value.exception_type == "ReadTimeout"
+    assert client.calls == 4
+    assert sleeps == [1.0, 3.0, 7.0]
 
 
 def test_resolve_platform_agent_spec_does_not_retry_hash_mismatch(

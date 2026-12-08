@@ -89,6 +89,7 @@ from harnyx_validator.application.ports.platform import (
 from harnyx_validator.infrastructure.transient_network import classify_transient_network_failure
 
 _GET_ATTEMPTS = 2
+_PLATFORM_ARTIFACT_READ_TIMEOUT_SECONDS = 60.0
 _PLATFORM_WORK_TASKS_READ_TIMEOUT_SECONDS = 300.0
 _PLATFORM_WORK_RESULT_TIMEOUT_SECONDS = 300.0
 _PLATFORM_TOOL_PROXY_GRANT_RETRY_DELAYS_SECONDS = (0.25, 1.0)
@@ -201,13 +202,13 @@ class HttpPlatformClient(PlatformPort):
             headers["Content-Type"] = "application/json"
         return headers
 
-    def _get(self, path: str, *, timeout_seconds: float | None = None) -> httpx.Response:
+    def _get(self, path: str, *, timeout: float | httpx.Timeout | None = None) -> httpx.Response:
         for attempt in range(_GET_ATTEMPTS):
             try:
                 with self._client() as client:
                     kwargs: dict[str, Any] = {}
-                    if timeout_seconds is not None:
-                        kwargs["timeout"] = timeout_seconds
+                    if timeout is not None:
+                        kwargs["timeout"] = timeout
                     return client.get(
                         path,
                         headers=self._request_headers("GET", path, b""),
@@ -334,7 +335,13 @@ class HttpPlatformClient(PlatformPort):
 
     def fetch_artifact(self, batch_id: UUID, artifact_id: UUID) -> bytes:
         path = f"/v1/miner-task-batches/{batch_id}/artifacts/{artifact_id}"
-        response = self._get(path)
+        timeout = httpx.Timeout(
+            connect=self.timeout_seconds,
+            read=max(self.timeout_seconds, _PLATFORM_ARTIFACT_READ_TIMEOUT_SECONDS),
+            write=self.timeout_seconds,
+            pool=self.timeout_seconds,
+        )
+        response = self._get(path, timeout=timeout)
         if response.status_code != httpx.codes.OK:
             raise PlatformClientError(
                 status_code=response.status_code,
