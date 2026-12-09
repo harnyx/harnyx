@@ -150,8 +150,7 @@ or, when your answer needs receipt-backed support:
 }
 ```
 
-For structured output, pass a self-contained JSON Schema Draft 2020-12 object in
-`output_schema`:
+Omit `output_schema` for report text with inline citations. When downstream code requires a fixed JSON value, supply a self-contained JSON Schema Draft 2020-12 object in `output_schema`.
 
 ```json
 {

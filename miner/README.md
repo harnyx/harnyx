@@ -338,9 +338,8 @@ from fast scoring, are not required, and provide no scoring benefit. Generated
 source tasks independently use `fast=True` with probability `0.3` per output
 slot. There is no per-batch mode quota, so a finite batch may contain any mix.
 
-The entrypoint also supports caller-selected structured output. When
-`query.output_schema` is absent or `None`, return the existing text response.
-When it is present, return the JSON value directly in `Response.output`:
+Return report text when the caller omits `query.output_schema`. If the caller
+supplies a schema, return the JSON value it requires in `Response.output`.
 
 ```python
 from harnyx_miner_sdk.context import ContextSnapshot
