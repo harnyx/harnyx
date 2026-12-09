@@ -223,6 +223,7 @@ MINER_TOOL_EMBEDDING_PRICING: Mapping[EmbeddingProviderName, Mapping[str, Embedd
 GENERATION_MODEL_PRICING: Mapping[str, ModelPricing] = {
     # Standard processing, verified 2026-10-03: https://developers.openai.com/api/docs/pricing
     "openai:gpt-6-luna": ModelPricing(0.10, 0.50, 0.0, 0.01, 0.125),
+    "openai:gpt-6.1-terra": ModelPricing(1.00, 5.00, 0.0, 0.05),
     "openrouter:openai/gpt-oss-20b": ModelPricing(0.03, 0.14, 0.0),
     "openrouter:openai/gpt-oss-120b": ModelPricing(0.039, 0.18, 0.0),
     # Historical/accounting prices only; Vertex runtime rejects Gemini models earlier than 3.
@@ -484,9 +485,8 @@ def price_octen_search(
     if full_content_extra_count < 0:
         raise ValueError("full_content_extra_count must be non-negative")
     query_rate = OCTEN_SEARCH_PREMIER_COST_USD if mode == "premier" else OCTEN_SEARCH_FAST_COST_USD
-    return (
-        (float(num_search_queries) * query_rate)
-        + (float(full_content_extra_count) * OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD)
+    return (float(num_search_queries) * query_rate) + (
+        float(full_content_extra_count) * OCTEN_SEARCH_FULL_CONTENT_EXTRA_COST_USD
     )
 
 
@@ -496,9 +496,8 @@ def price_octen_extract(*, standard_urls: int = 0, advanced_urls: int = 0) -> fl
         raise ValueError("standard_urls must be non-negative")
     if advanced_urls < 0:
         raise ValueError("advanced_urls must be non-negative")
-    return (
-        (float(standard_urls) * OCTEN_EXTRACT_STANDARD_URL_COST_USD)
-        + (float(advanced_urls) * OCTEN_EXTRACT_ADVANCED_URL_COST_USD)
+    return (float(standard_urls) * OCTEN_EXTRACT_STANDARD_URL_COST_USD) + (
+        float(advanced_urls) * OCTEN_EXTRACT_ADVANCED_URL_COST_USD
     )
 
 
@@ -598,7 +597,6 @@ def price_decision(provider: DecisionProviderName, model: str, usage: DecisionUs
     if card is None or usage.input_tokens is None or usage.output_tokens is None:
         return None
     return (usage.input_tokens * card.input_per_million + usage.output_tokens * card.output_per_million) / 1_000_000
-
 
 
 def price_reax_decision(model: str, tier: str, usage: DecisionUsage) -> float | None:

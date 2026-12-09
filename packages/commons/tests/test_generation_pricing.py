@@ -131,6 +131,25 @@ def test_luna_prices_disjoint_cache_writes_and_reads_without_double_billing_reas
     assert breakdown["usd_cost"] == pytest.approx(0.04395)
 
 
+def test_terra_prices_cached_input_without_double_billing_reasoning() -> None:
+    breakdown = generation_usage_cost_breakdown(
+        LlmUsage(
+            prompt_tokens=100_000,
+            prompt_cached_tokens=20_000,
+            completion_tokens=10_000,
+            reasoning_tokens=6_000,
+        ),
+        provider="openai",
+        model="gpt-6.1-terra",
+    )
+    assert breakdown["pricing_missing"] is False
+    assert breakdown["pricing_key"] == "openai:gpt-6.1-terra"
+    assert breakdown["usd_cost_input"] == pytest.approx(0.081)
+    assert breakdown["usd_cost_output"] == pytest.approx(0.02)
+    assert breakdown["usd_cost_reasoning"] == pytest.approx(0.03)
+    assert breakdown["usd_cost"] == pytest.approx(0.131)
+
+
 @pytest.mark.parametrize(("tokens", "expected"), [(272_000, 0.0277), (272_001, 0.0551502)])
 def test_luna_long_context_prices_the_entire_request(tokens: int, expected: float) -> None:
     breakdown = generation_usage_cost_breakdown(
