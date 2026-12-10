@@ -282,10 +282,10 @@ def test_pipeline_rejects_out_of_range_solver_miss_f1(bad_threshold):
 
 
 async def test_oversize_non_ascii_draft_header_rejected_before_any_solver_call():
-    """13,400 Korean chars expand to >80,000 ASCII JSON chars and must reject before paid solvers run."""
+    """Rubric payloads exceeding MAX_REFERENCE_RUBRIC_CHARS must reject before paid solvers run."""
     from pydantic import ValidationError
 
-    oversize_korean = "가" * 13_400
+    oversize_korean = "가" * 80_001
     base = draft()
     with pytest.raises(ValidationError, match="exceeds maximum length"):
         base.__class__(**(base.model_dump() | {"answer_components": [oversize_korean]}))
@@ -298,5 +298,5 @@ async def test_oversize_non_ascii_draft_header_rejected_before_any_solver_call()
 
     runner = FakeRunner()
     result = await run(MutatingAuthor(), runner)
-    assert result.finalized is None and result.error_type == "ValueError"
+    assert result.finalized is None and result.error_type == "ValidationError"
     assert runner.calls == [] and result.cycles == []

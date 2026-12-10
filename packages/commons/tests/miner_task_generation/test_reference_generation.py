@@ -5,6 +5,7 @@ import socket
 import pytest
 from public.packages.commons.tests.miner_task_generation.candidate_fixtures import author_reference, draft
 
+from harnyx_commons.domain.miner_task import ReferenceAnswerRubric
 from harnyx_commons.miner_task_generation.contracts import ReferenceValidationError
 from harnyx_commons.miner_task_generation.reference_generation import render_author_reference
 from harnyx_commons.miner_task_generation.source_urls import public_addresses
@@ -26,7 +27,8 @@ async def test_author_prose_and_frozen_structured_answer_render_without_host_sou
     answer = result.reference_answer
     assert answer is not None and answer.text == ('{"item":"item"}' if structured else "item [[1]]")
     assert answer.citations[0].excerpts[0].text == "item"
-    assert "Required final-answer components" in answer.note
+    assert answer.rubric == ReferenceAnswerRubric(answer_components=("item",), scope="named edition")
+    assert answer.note == ("The source identifies item [[1]]." if structured else None)
 
 
 async def test_bibliographic_citation_does_not_discard_a_tested_reference():
@@ -91,12 +93,22 @@ async def test_structured_report_cannot_be_misplaced_or_empty(answer_text, note)
 
 
 async def test_oversize_structured_research_report_raises_validation_error_instead_of_truncating():
-    """An 80,000-char structured report plus rubric header must reject rather than silently slice prose."""
+    """An 80,000-char structured report fits cleanly when rubric is separate; >80,000 chars rejects without slicing."""
     full_limit_report = ("x" * (80_000 - len(" [[1]]"))) + " [[1]]"
     assert len(full_limit_report) == 80_000
     packet = author_reference(True).model_copy(update={"note": full_limit_report})
-    with pytest.raises(ReferenceValidationError, match="exceeds maximum length"):
-        await render_author_reference(draft(True), packet)
+    rendered = await render_author_reference(draft(True), packet)
+    assert rendered.reference_answer is not None
+    assert rendered.reference_answer.note == full_limit_report
+    assert rendered.reference_answer.rubric == ReferenceAnswerRubric(
+        answer_components=("item",), scope="named edition"
+    )
+
+    oversize_report = ("x" * (80_001 - len(" [[1]]"))) + " [[1]]"
+    assert len(oversize_report) == 80_001
+    oversize_packet = author_reference(True).model_copy(update={"note": oversize_report})
+    with pytest.raises(ReferenceValidationError, match="at most 80000 characters"):
+        await render_author_reference(draft(True), oversize_packet)
 
 
 @pytest.mark.parametrize("count", [400, 401])

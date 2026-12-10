@@ -819,8 +819,31 @@ def test_hydration_preserves_optional_note_for_plain_and_structured_answers() ->
         receipt_log=InMemoryReceiptLog(),
     )
 
-    assert prose.note == "Scope qualification."
+    assert prose.note == "  Scope qualification.  "
     assert structured.note == "Structured correction."
+
+
+def test_hydration_preserves_indented_note_for_pairwise_tie() -> None:
+    from harnyx_commons.domain.miner_task import ReferenceAnswer
+    from harnyx_commons.miner_task_scoring import _render_answer_for_judge
+    from harnyx_miner_sdk.query import Response as SdkResponse
+
+    indented_note = "    code()  "
+    sdk_payload = SdkResponse(text="Answer", note=indented_note).model_dump(mode="json")
+    hydrated = hydrate_miner_response_payload(
+        sdk_payload,
+        query=Query(text="question"),
+        session_id=uuid4(),
+        receipt_log=InMemoryReceiptLog(),
+    )
+    assert hydrated.note == indented_note
+    rendered_cand = _render_answer_for_judge(position="first", answer=hydrated)
+    rendered_ref = _render_answer_for_judge(
+        position="first",
+        answer=ReferenceAnswer(text="Answer", note=indented_note),
+    )
+    assert rendered_cand == rendered_ref
+    assert rendered_cand["note"] == indented_note
 
 
 @pytest.mark.parametrize("note", ["", "   ", "x" * 80_001])

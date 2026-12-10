@@ -921,6 +921,7 @@ Body: [MinerTaskBatchModel](#model-minertaskbatchmodel)
 |  | `reference_answer` |  | req | [ReferenceAnswer](#model-referenceanswer) |
 |  |  | `citations` | opt | array[[AnswerCitation](#model-answercitation) (nullable)] (nullable) |
 |  |  | `note` | opt | `string` (nullable) |
+|  |  | `rubric` | opt | [ReferenceAnswerRubric](#model-referenceanswerrubric) (nullable) |
 |  |  | `text` | req | `string` |
 |  | `task_id` |  | req | `string` (format: uuid) |
 |  | `timeout_seconds` |  | opt | `integer` (default: 300) |
@@ -5911,6 +5912,9 @@ Body: [StatusResponse](#model-statusresponse)
 |  |  | `title` | opt | `string` (nullable) |
 |  |  | `url` | req | `string` |
 |  | `note` |  | opt | `string` (nullable) |
+|  | `rubric` |  | opt | [ReferenceAnswerRubric](#model-referenceanswerrubric) (nullable) |
+|  |  | `answer_components` | opt | array[`string`] (default: []) |
+|  |  | `scope` | opt | `string` (nullable) |
 |  | `text` |  | req | `string` |
 | `task_id` |  |  | req | `string` (format: uuid) |
 | `timeout_seconds` |  |  | opt | `integer` (default: 300) |
@@ -6479,6 +6483,7 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `reference_answer` |  | req | [ReferenceAnswer](#model-referenceanswer) |
 |  |  | `citations` | opt | array[[AnswerCitation](#model-answercitation) (nullable)] (nullable) |
 |  |  | `note` | opt | `string` (nullable) |
+|  |  | `rubric` | opt | [ReferenceAnswerRubric](#model-referenceanswerrubric) (nullable) |
 |  |  | `text` | req | `string` |
 |  | `task_id` |  | req | `string` (format: uuid) |
 |  | `timeout_seconds` |  | opt | `integer` (default: 300) |
@@ -7916,6 +7921,7 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `reference_answer` |  | req | [ReferenceAnswer](#model-referenceanswer) |
 |  |  | `citations` | opt | array[[AnswerCitation](#model-answercitation) (nullable)] (nullable) |
 |  |  | `note` | opt | `string` (nullable) |
+|  |  | `rubric` | opt | [ReferenceAnswerRubric](#model-referenceanswerrubric) (nullable) |
 |  |  | `text` | req | `string` |
 |  | `task_id` |  | req | `string` (format: uuid) |
 |  | `timeout_seconds` |  | opt | `integer` (default: 300) |
@@ -9259,6 +9265,9 @@ Body: [StatusResponse](#model-statusresponse)
 |  | `title` |  | opt | `string` (nullable) |
 |  | `url` |  | req | `string` |
 | `note` |  |  | opt | `string` (nullable) |
+| `rubric` |  |  | opt | [ReferenceAnswerRubric](#model-referenceanswerrubric) (nullable) |
+|  | `answer_components` |  | opt | array[`string`] (default: []) |
+|  | `scope` |  | opt | `string` (nullable) |
 | `text` |  |  | req | `string` |
 
 <details>
@@ -9303,6 +9312,16 @@ Body: [StatusResponse](#model-statusresponse)
       "description": "Optional public supplementary content that may explain, qualify, support, or correct the required answer. It cannot replace or repair a missing or invalid answer. Factual claims use the same citations array.",
       "title": "Note"
     },
+    "rubric": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ReferenceAnswerRubric"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "text": {
       "minLength": 1,
       "title": "Text",
@@ -9313,6 +9332,50 @@ Body: [StatusResponse](#model-statusresponse)
     "text"
   ],
   "title": "ReferenceAnswer",
+  "type": "object"
+}
+```
+
+</details>
+
+<a id="model-referenceanswerrubric"></a>
+### Model: ReferenceAnswerRubric
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `answer_components` |  |  | opt | array[`string`] (default: []) |
+| `scope` |  |  | opt | `string` (nullable) |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "additionalProperties": false,
+  "description": "Authoritative F1 grading rubric; never exposed to pairwise judges or public monitoring.",
+  "properties": {
+    "answer_components": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Answer Components",
+      "type": "array"
+    },
+    "scope": {
+      "anyOf": [
+        {
+          "maxLength": 80000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Scope"
+    }
+  },
+  "title": "ReferenceAnswerRubric",
   "type": "object"
 }
 ```

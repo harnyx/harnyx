@@ -12,11 +12,10 @@ from time import monotonic
 from typing import Protocol, TypeVar
 from uuid import uuid4
 
-from harnyx_commons.domain.miner_task import MinerTask, Query
+from harnyx_commons.domain.miner_task import MinerTask, Query, ReferenceAnswerRubric
 from harnyx_commons.miner_task_fast_scoring import (
     FastJudgeAssessment,
     calculate_fast_f1,
-    format_author_reference_note,
 )
 from harnyx_commons.task_ownership import wait_for_owned_task
 
@@ -141,8 +140,8 @@ class CandidatePipeline:
         def validate_mode(draft: QuestionDraft) -> None:
             if isinstance(draft, StructuredQuestionDraft) != (mode == "structured"):
                 raise ValueError("Author draft does not match its assigned response mode")
-            format_author_reference_note(
-                answer_components=draft.answer_components,
+            ReferenceAnswerRubric(
+                answer_components=tuple(draft.answer_components),
                 scope=draft.scope,
             )
 

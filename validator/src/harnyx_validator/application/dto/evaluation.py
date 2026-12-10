@@ -17,6 +17,7 @@ from harnyx_commons.domain.miner_task import (
     MinerTask,
     MinerTaskExecutionInput,
     MinerTaskScoringContract,
+    PublicMinerTask,
     Query,
     Response,
 )
@@ -188,7 +189,7 @@ class MinerTaskExecutionRequest(BaseModel):
 class MinerTaskRunRequest(MinerTaskExecutionRequest):
     """Input for local combined execution and evaluation."""
 
-    task: MinerTask
+    task: MinerTask | PublicMinerTask
 
 
 class TaskRunOutcome(BaseModel):
@@ -331,7 +332,7 @@ class MinerTaskAttemptAuditRecord(BaseModel):
     validator_session_id: UUID
     batch_id: UUID
     artifact: ScriptArtifactSpec | None = None
-    task: MinerTask | None = None
+    task: MinerTask | PublicMinerTask | None = None
     artifact_id: UUID
     task_id: UUID
     attempt_number: int = Field(ge=1)
@@ -403,7 +404,7 @@ class PlatformOwnedTaskExecution(BaseModel):
     batch_id: UUID
     scoring_contract: MinerTaskScoringContract = "native-v1"
     artifact: ScriptArtifactSpec | None = None
-    task: MinerTask | None = None
+    task: MinerTask | PublicMinerTask | None = None
     artifact_id: UUID
     task_id: UUID
     attempt_number: int = Field(ge=1)

@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from harnyx_commons.domain.miner_task import AnswerCitation, MinerTask, ReferenceAnswer, Response
+from harnyx_commons.domain.miner_task import (
+    AnswerCitation,
+    MinerTask,
+    PublicMinerTask,
+    ReferenceAnswer,
+    Response,
+)
 from harnyx_commons.domain.tool_usage import LlmModelUsageCost
 from harnyx_commons.llm.provider_factory import build_routed_llm_provider
 from harnyx_commons.miner_task_ranking import (
@@ -350,7 +356,7 @@ class LocalEvaluationRuntime:
     _progress_reporter: _CliProgressReporter | None
     _rerank_provider_registry: CachedRerankProviderRegistry | None = None
 
-    def session_ttl_for(self, task: MinerTask) -> timedelta:
+    def session_ttl_for(self, task: MinerTask | PublicMinerTask) -> timedelta:
         return self._runner._config.session_ttl_for(task)
 
     @classmethod
@@ -536,7 +542,7 @@ class LocalEvaluationRuntime:
         agent_source: bytes,
         artifact: ScriptArtifactSpec,
         batch_id: UUID,
-        tasks: Sequence[MinerTask],
+        tasks: Sequence[MinerTask | PublicMinerTask],
         scoring_service: EvaluationScoringService | None = None,
     ) -> ArtifactEvaluationOutcome:
         if self._progress_reporter is not None:
@@ -1168,7 +1174,7 @@ def _build_report(
     target_bytes: bytes,
     target_artifact: ScriptArtifactSpec,
     target_submissions: Sequence[MinerTaskRunSubmission],
-    tasks: Sequence[MinerTask],
+    tasks: Sequence[MinerTask | PublicMinerTask],
     champion_artifact: ScriptArtifactSpec | None,
     champion_submissions: Sequence[MinerTaskRunSubmission] | None,
     mode: str,
@@ -1306,7 +1312,7 @@ def _build_report(
 
 def _task_report(
     *,
-    task: MinerTask,
+    task: MinerTask | PublicMinerTask,
     target_submission: MinerTaskRunSubmission | None,
     champion_submission: MinerTaskRunSubmission | None,
     recorded_rows: Sequence[dict[str, object]] | None,

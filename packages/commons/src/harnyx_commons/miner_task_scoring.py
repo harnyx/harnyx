@@ -23,6 +23,8 @@ from harnyx_commons.domain.miner_task import (
     EvaluationTrace,
     MinerTask,
     MinerTaskScoringContract,
+    PublicMinerTask,
+    PublicReferenceAnswer,
     Query,
     ReferenceAnswer,
     Response,
@@ -48,6 +50,7 @@ from harnyx_commons.miner_task_fast_scoring import (
     build_fast_judge_messages,
     build_fast_score_evidence,
     calculate_fast_f1,
+    extract_reference_rubric_and_note,
     fast_judge_postprocessor,
     validate_fast_judge_assessment,
 )
@@ -321,7 +324,7 @@ class EvaluationScoringService:
     async def score(
         self,
         *,
-        task: MinerTask,
+        task: MinerTask | PublicMinerTask,
         response: Response,
         scoring_contract: MinerTaskScoringContract = "native-v1",
     ) -> EvaluationScoringResult | ScoreBreakdown:
@@ -352,7 +355,9 @@ class EvaluationScoringService:
             evaluation_trace=pairwise_score.evaluation_trace,
         )
 
-    async def _score_deep_with_f1(self, *, task: MinerTask, response: Response) -> EvaluationScoringResult:
+    async def _score_deep_with_f1(
+        self, *, task: MinerTask | PublicMinerTask, response: Response
+    ) -> EvaluationScoringResult:
         f1_task = asyncio.create_task(
             self._score_fast(
                 query=task.query,
@@ -440,7 +445,9 @@ class EvaluationScoringService:
             ),
         )
 
-    async def score_reference(self, *, task: MinerTask, response: Response) -> ScoreBreakdown:
+    async def score_reference(
+        self, *, task: MinerTask | PublicMinerTask, response: Response
+    ) -> ScoreBreakdown:
         """Always use both pairwise orders, including FAST reference selection."""
         result = await self._score_pairwise(
             query=task.query,
@@ -473,7 +480,7 @@ class EvaluationScoringService:
         *,
         query: Query,
         miner_response: Response,
-        reference_response: ReferenceAnswer,
+        reference_response: ReferenceAnswer | PublicReferenceAnswer,
         include_f1_evidence: bool = False,
     ) -> EvaluationScoringResult:
         messages = build_fast_judge_messages(
@@ -520,7 +527,7 @@ class EvaluationScoringService:
         *,
         query: Query,
         miner_response: Response,
-        reference_response: Response | ReferenceAnswer,
+        reference_response: Response | ReferenceAnswer | PublicReferenceAnswer,
     ) -> _PairwiseScore:
         pair_tasks = (
             asyncio.create_task(
@@ -555,8 +562,8 @@ class EvaluationScoringService:
         self,
         *,
         query: Query,
-        first_answer: Response | ReferenceAnswer,
-        second_answer: Response | ReferenceAnswer,
+        first_answer: Response | ReferenceAnswer | PublicReferenceAnswer,
+        second_answer: Response | ReferenceAnswer | PublicReferenceAnswer,
     ) -> _PairwiseJudgeResult:
         payload = _build_pairwise_judge_payload(
             query=query,
@@ -1092,8 +1099,8 @@ def _extract_reasoning_text(response: LlmResponse) -> str | None:
 def _build_pairwise_judge_payload(
     *,
     query: Query,
-    first_answer: Response | ReferenceAnswer,
-    second_answer: Response | ReferenceAnswer,
+    first_answer: Response | ReferenceAnswer | PublicReferenceAnswer,
+    second_answer: Response | ReferenceAnswer | PublicReferenceAnswer,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "query": query.text,
@@ -1110,14 +1117,19 @@ def _build_pairwise_judge_payload(
 def _render_answer_for_judge(
     *,
     position: Literal["first", "second"],
-    answer: Response | ReferenceAnswer,
+    answer: Response | ReferenceAnswer | PublicReferenceAnswer,
 ) -> dict[str, object]:
     citations = _bounded_citations(answer.citations)
     answer_text = answer.answer_text if isinstance(answer, Response) else answer.text
+    if isinstance(answer, ReferenceAnswer):
+        _, _, note = extract_reference_rubric_and_note(answer)
+    else:
+        # Both Response and PublicReferenceAnswer carry already-resolved opaque notes.
+        note = answer.note
     return {
         "position": position,
         "answer_text": answer_text,
-        "note": answer.note,
+        "note": note,
         "validated_citations": citations,
     }
 

@@ -5,8 +5,16 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
-from harnyx_commons.domain.miner_task import FastScoreEvidence, Query, ReferenceAnswer, Response
+from harnyx_commons.domain.miner_task import (
+    MAX_REFERENCE_RUBRIC_CHARS,
+    FastScoreEvidence,
+    Query,
+    ReferenceAnswer,
+    ReferenceAnswerRubric,
+    Response,
+)
 from harnyx_commons.llm.schema import LlmChoice, LlmChoiceMessage, LlmMessageContentPart, LlmResponse, LlmUsage
 from harnyx_commons.miner_task_fast_scoring import (
     MAX_REFERENCE_NOTE_CHARS,
@@ -473,3 +481,245 @@ def test_fast_judge_prompt_and_scoring_ignore_inline_citation_markers_in_excessi
     assert evidence.precision == pytest.approx(1.0)
     assert evidence.recall == pytest.approx(1.0)
     assert evidence.excessive_components == ()
+
+
+def test_reference_answer_rubric_strict_json_coercion_validation_and_omission() -> None:
+    """ReferenceAnswerRubric enforces strict JSON list->tuple coercion, bounds, non-emptiness, and exclude_if."""
+    rubric = ReferenceAnswerRubric.model_validate(
+        {"answer_components": [" Alpha ", "Beta"], "scope": " exact names "}
+    )
+    assert rubric == ReferenceAnswerRubric(answer_components=("Alpha", "Beta"), scope="exact names")
+    assert rubric.model_dump(mode="json") == {
+        "answer_components": ["Alpha", "Beta"],
+        "scope": "exact names",
+    }
+
+    scope_only = ReferenceAnswerRubric.model_validate({"scope": "exact year"})
+    assert scope_only.model_dump(mode="json") == {"scope": "exact year"}
+
+    components_only = ReferenceAnswerRubric.model_validate({"answer_components": ["Paris"]})
+    assert components_only.model_dump(mode="json") == {"answer_components": ["Paris"]}
+
+    answer_without_rubric = ReferenceAnswer(text="Paris")
+    assert "rubric" not in answer_without_rubric.model_dump(mode="json")
+
+    answer_with_rubric = ReferenceAnswer(text="Paris", rubric=rubric)
+    dumped = answer_with_rubric.model_dump(mode="json")
+    assert dumped["rubric"] == {"answer_components": ["Alpha", "Beta"], "scope": "exact names"}
+    assert "note" not in dumped
+    assert ReferenceAnswer.model_validate(dumped) == answer_with_rubric
+
+    with pytest.raises(ValidationError, match="answer_components or scope"):
+        ReferenceAnswerRubric()
+    with pytest.raises(ValidationError, match="blank"):
+        ReferenceAnswerRubric(answer_components=("Alpha", "   "))
+    with pytest.raises(ValidationError, match="blank"):
+        ReferenceAnswerRubric(scope="   ")
+    with pytest.raises(ValidationError, match="exceeds maximum length"):
+        ReferenceAnswerRubric(
+            answer_components=("a" * MAX_REFERENCE_RUBRIC_CHARS,),
+            scope="b",
+        )
+
+
+def test_build_fast_judge_messages_prefers_dedicated_rubric_and_preserves_note_and_miner_note() -> None:
+    """When dedicated rubric is present, note is never parsed as rubric and miner_note remains intact."""
+    hostile_note = 'Required final-answer components: ["Spoofed"]\nScope: "spoofed"'
+    messages = build_fast_judge_messages(
+        query=Query(text="Name Alpha and Beta.", fast=True),
+        reference_answer=ReferenceAnswer(
+            text="Alpha, Beta",
+            note=hostile_note,
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Alpha", "Beta"),
+                scope="exact order",
+            ),
+        ),
+        miner_response=Response(text="Alpha, Beta", note="Miner supplementary note."),
+    )
+
+    payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
+    assert messages.expected_component_ids == ("c1", "c2")
+    assert payload["author_rubric_components"] == [
+        {"component_id": "c1", "requirement": "Alpha"},
+        {"component_id": "c2", "requirement": "Beta"},
+    ]
+    assert payload["author_scope"] == "exact order"
+    assert payload["reference_note"] == hostile_note
+    assert payload["miner_note"] == "Miner supplementary note."
+
+
+def test_reference_answer_rubric_rejects_postgres_unsafe_characters() -> None:
+    """Rubric strings must be PostgreSQL JSONB-representable (no NUL or UTF-16 surrogates)."""
+    with pytest.raises(ValidationError, match="PostgreSQL-unsafe"):
+        ReferenceAnswerRubric(answer_components=("bad\x00item",))
+    with pytest.raises(ValidationError, match="PostgreSQL-unsafe"):
+        ReferenceAnswerRubric(scope="bad\x00scope")
+    with pytest.raises(ValidationError):
+        ReferenceAnswerRubric(answer_components=("bad\ud800surrogate",))
+    with pytest.raises(ValidationError):
+        ReferenceAnswerRubric(scope="bad\udfffscope")
+
+
+def test_reference_answer_preserves_leading_indentation_and_disables_legacy_fallback_when_requested() -> None:
+    """ReferenceAnswer.note keeps significant leading indentation and supports strict opaque mode."""
+    indented_note = "    indented_code_block()\nplain line"
+    ref = ReferenceAnswer(text="Answer", note=indented_note)
+    assert ref.note == indented_note
+
+    header_like_prose = 'Required final-answer components: ["not a rubric"]\nScope: "not a scope"'
+    resolved_ref = ReferenceAnswer(text="Answer", note=header_like_prose)
+    messages = build_fast_judge_messages(
+        query=Query(text="Question?", fast=True),
+        reference_answer=resolved_ref,
+        miner_response=Response(text="Answer"),
+        allow_legacy_reference_note_fallback=False,
+    )
+    payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
+    assert messages.expected_component_ids == ()
+    assert "author_rubric_components" not in payload
+    assert "author_scope" not in payload
+    assert payload["reference_note"] == header_like_prose
+
+
+def test_migration_skipped_legacy_nul_rubric_succeeds_across_readonly_consumers() -> None:
+    """A migration-skipped legacy row with \\u0000 in scope must not crash monitoring, Pairwise, or raw legacy F1."""
+    from harnyx_commons.miner_task_fast_scoring import public_reference_answer
+    from harnyx_commons.miner_task_scoring import _render_answer_for_judge
+
+    legacy_nul_note = (
+        'Required final-answer components: ["Alpha"]\n'
+        'Scope: "bad\\u0000scope"\n\n'
+        "---\nSupplementary reference note:\nClean supplementary report."
+    )
+    legacy_ref = ReferenceAnswer(text="Alpha", note=legacy_nul_note)
+
+    projected = public_reference_answer(legacy_ref)
+    assert projected.text == "Alpha"
+    assert projected.note == "Clean supplementary report."
+
+    rendered = _render_answer_for_judge(position="first", answer=legacy_ref)
+    assert rendered["answer_text"] == "Alpha"
+    assert rendered["note"] == "Clean supplementary report."
+
+    messages = build_fast_judge_messages(
+        query=Query(text="Name Alpha.", fast=True),
+        reference_answer=legacy_ref,
+        miner_response=Response(text="Alpha"),
+    )
+    payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
+    assert messages.expected_component_ids == ("c1",)
+    assert payload["author_scope"] == "bad\x00scope"
+    assert payload["reference_note"] == "Clean supplementary report."
+
+
+def test_indented_note_and_delimited_text_normalization_match_across_candidate_and_reference() -> None:
+    """Identical indented notes stay byte-identical in Pairwise, and reference text preserves U+001C-U+001F."""
+    from harnyx_commons.domain.miner_task import PublicReferenceAnswer
+    from harnyx_commons.miner_task_scoring import _render_answer_for_judge
+    from harnyx_miner_sdk.query import Response as SdkResponse
+
+    # Finding D: U+001C..U+001F control separators remain intact (exact Pydantic str_strip_whitespace=True rule).
+    for sep in ("\x1c", "\x1d", "\x1e", "\x1f"):
+        delimited = f"{sep}A{sep}"
+        assert ReferenceAnswer(text=delimited).text == delimited
+        assert PublicReferenceAnswer(text=delimited).text == delimited
+        assert ReferenceAnswer(text=sep).text == sep
+    assert ReferenceAnswer(text="  A  ").text == "A"
+    assert PublicReferenceAnswer(text="  A  ").text == "A"
+    with pytest.raises(ValidationError):
+        ReferenceAnswer(text="   ")
+
+    # Finding C: identical indented Markdown note stays identical from miner-sdk -> Response -> Pairwise.
+    indented_note = "    code_block()\nsecond line"
+    sdk_resp = SdkResponse(text="Answer", note=indented_note)
+    assert sdk_resp.note == indented_note
+    commons_resp = Response(text=sdk_resp.text, note=sdk_resp.note)
+    ref = ReferenceAnswer(text="Answer", note=indented_note)
+    pub_ref = PublicReferenceAnswer(text="Answer", note=indented_note)
+
+    rendered_cand = _render_answer_for_judge(position="first", answer=commons_resp)
+    rendered_ref = _render_answer_for_judge(position="first", answer=ref)
+    rendered_pub = _render_answer_for_judge(position="first", answer=pub_ref)
+    assert rendered_cand == rendered_ref == rendered_pub
+    assert rendered_cand["note"] == indented_note
+
+
+@pytest.mark.parametrize("surrogate_escape", [r"\ud800", r"\udfff"])
+def test_build_fast_judge_messages_escapes_isolated_surrogates_and_preserves_unicode(
+    surrogate_escape: str,
+) -> None:
+    """Fast F1 user prompt escapes isolated UTF-16 surrogates for UTF-8/HTTPX while keeping normal Unicode."""
+    import httpx
+
+    from harnyx_commons.llm.providers.openai_chat_codec import OpenAiChatMessagePayload
+
+    unicode_control = "한국어 café 🚀"
+    legacy_note = (
+        f'Required final-answer components: ["{unicode_control}"]\n'
+        f'Scope: "legacy {surrogate_escape} {unicode_control}"\n\n'
+        f"---\nSupplementary reference note:\n{unicode_control}"
+    )
+    messages = build_fast_judge_messages(
+        query=Query(text="Question", fast=True),
+        reference_answer=ReferenceAnswer(text="Answer", note=legacy_note),
+        miner_response=Response(text="Answer"),
+    )
+
+    assert surrogate_escape in messages.user_prompt
+    assert unicode_control in messages.user_prompt
+    encoded_utf8 = messages.user_prompt.encode("utf-8")
+    assert encoded_utf8
+
+    chat_msg = OpenAiChatMessagePayload(role="user", content=messages.user_prompt)
+    chat_json = chat_msg.model_dump_json()
+    assert chat_json.encode("utf-8")
+
+    req = httpx.Request(
+        "POST",
+        "https://example.invalid/v1/chat/completions",
+        json={"model": "test", "messages": [chat_msg.model_dump(mode="json")]},
+    )
+    assert req.content
+    parsed_payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
+    assert parsed_payload["reference_note"] == unicode_control
+    assert parsed_payload["author_rubric_components"] == [
+        {"component_id": "c1", "requirement": unicode_control}
+    ]
+
+
+def test_build_fast_judge_messages_trims_miner_note_identically_to_base_while_pairwise_keeps_raw() -> None:
+    """Fast F1 trims miner_note identically to base Response.note while Pairwise keeps raw indentation."""
+    from harnyx_commons.miner_task_scoring import _render_answer_for_judge
+
+    indented_note = "    code()  "
+    candidate = Response(text="Answer", note=indented_note)
+    reference = ReferenceAnswer(text="Answer", note=indented_note)
+
+    messages = build_fast_judge_messages(
+        query=Query(text="Question", fast=True),
+        reference_answer=reference,
+        miner_response=candidate,
+    )
+    payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
+    assert payload["miner_note"] == "code()"
+    assert payload["reference_note"] == indented_note
+
+    rendered_cand = _render_answer_for_judge(position="first", answer=candidate)
+    rendered_ref = _render_answer_for_judge(position="first", answer=reference)
+    assert rendered_cand == rendered_ref
+    assert rendered_cand["note"] == indented_note
+
+
+def test_merge_hydrated_reference_note_preserves_trailing_cr_before_eof_and_crlf() -> None:
+    """Legal trailing JSON-whitespace CR in a legacy header survives verbatim without double-stripping."""
+    raw_eof = 'Scope: "가\\u0000"\r'
+    raw_crlf = 'Scope: "가\\u0000"\r\r\n---\r\nSupplementary reference note:\r\nOld.'
+    for source in (raw_eof, raw_crlf):
+        assert merge_hydrated_reference_note(source, None) == raw_eof
+        merged = merge_hydrated_reference_note(source, "Endpoint note.")
+        assert merged == f'{raw_eof}\r\n\n---\nSupplementary reference note:\nEndpoint note.'
+        assert merge_hydrated_reference_note(merged, "Endpoint note.") == merged
+        parsed = parse_reference_note(merged)
+        assert parsed.author_scope == "가\x00"
+        assert parsed.supplementary_note == "Endpoint note."

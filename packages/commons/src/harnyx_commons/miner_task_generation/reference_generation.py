@@ -10,9 +10,8 @@ from harnyx_commons.application.miner_response_hydration import (
     MAX_TOTAL_CITATION_EVIDENCE_CHARS,
     validate_citation_references,
 )
-from harnyx_commons.domain.miner_task import ReferenceAnswer, Response
+from harnyx_commons.domain.miner_task import ReferenceAnswer, ReferenceAnswerRubric, Response
 from harnyx_commons.json_types import JsonValue
-from harnyx_commons.miner_task_fast_scoring import format_author_reference_note
 from harnyx_miner_sdk.structured_output import compact_json, validate_output_size
 
 from .contracts import (
@@ -58,15 +57,14 @@ def _render_author_reference(
         > MAX_TOTAL_CITATION_EVIDENCE_CHARS
     ):
         raise ValueError("Reference evidence exceeds the existing materialized citation limit")
-    note = format_author_reference_note(
-        answer_components=draft.answer_components,
+    rubric = ReferenceAnswerRubric(
+        answer_components=tuple(draft.answer_components),
         scope=draft.scope,
-        supplementary_note=reference.note,
     )
     if isinstance(draft, StructuredQuestionDraft):
         if reference.answer_text is not None or not reference.note or not reference.note.strip():
             raise ValueError("Structured reference requires answer_text=null and its complete research report in note")
-        response = Response(output=structured_answer, note=note)
+        response = Response(output=structured_answer, note=reference.note)
         text = compact_json(structured_answer)
     else:
         if reference.answer_text is None:
@@ -74,6 +72,8 @@ def _render_author_reference(
         if reference.note is not None:
             raise ValueError("Plain-text reference requires its complete research report in answer_text and note=null")
         text = reference.answer_text
-        response = Response(text=text, note=note)
+        response = Response(text=text, note=None)
     validate_citation_references((response.text, response.output, response.note), citations)
-    return TerminalReference(reference_answer=ReferenceAnswer(text=text, note=note, citations=citations))
+    return TerminalReference(
+        reference_answer=ReferenceAnswer(text=text, note=response.note, citations=citations, rubric=rubric)
+    )

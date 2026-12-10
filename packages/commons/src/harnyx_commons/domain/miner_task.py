@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Iterable
 from enum import StrEnum
-from typing import Any, Literal, Self, cast
+from typing import Annotated, Any, Literal, Self, cast
 from uuid import UUID
 
 from pydantic import (
@@ -15,6 +15,7 @@ from pydantic import (
     Field,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StringConstraints,
     TypeAdapter,
     field_validator,
     model_serializer,
@@ -33,6 +34,8 @@ from harnyx_miner_sdk.structured_output import compact_json, validate_output_siz
 _JUDGE_USAGE_ADAPTER = TypeAdapter(JudgeUsageSummary)
 _TOOL_USAGE_ADAPTER = TypeAdapter(ToolUsageSummary)
 DEFAULT_MINER_TASK_BUDGET_USD = 0.5
+MAX_REFERENCE_RUBRIC_CHARS = 80_000
+_POSTGRES_UNSAFE_RUBRIC_CHARACTER = re.compile("[\x00\ud800-\udfff]")
 MinerTaskScoringContract = Literal["native-v1", "f1-deep-v1"]
 F1_DEEP_SCORING_VERSION = "f1-deep-v1"
 _POSITIONAL_CITATIONS_DESCRIPTION = (
@@ -132,7 +135,75 @@ class AnswerCitation(BaseModel):
         return tuple(value) if isinstance(value, list) else value
 
 
-class ReferenceAnswer(_TextModel):
+class ReferenceAnswerRubric(BaseModel):
+    """Authoritative F1 grading rubric; never exposed to pairwise judges or public monitoring."""
+
+    model_config = COMMONS_STRICT_CONFIG
+
+    answer_components: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: len(value) == 0,
+    )
+    scope: str | None = Field(
+        default=None,
+        max_length=MAX_REFERENCE_RUBRIC_CHARS,
+        exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("answer_components", mode="before")
+    @classmethod
+    def _normalize_answer_components(cls, value: object) -> object:
+        if isinstance(value, list):
+            return tuple(value)
+        return value
+
+    @field_validator("answer_components")
+    @classmethod
+    def _validate_answer_components(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("reference rubric answer_components must not contain blank items")
+            if _POSTGRES_UNSAFE_RUBRIC_CHARACTER.search(stripped) is not None:
+                raise ValueError(
+                    "reference rubric answer_components must not contain PostgreSQL-unsafe NUL or surrogate characters"
+                )
+            cleaned.append(stripped)
+        return tuple(cleaned)
+
+    @field_validator("scope")
+    @classmethod
+    def _validate_scope(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("reference rubric scope must not be blank")
+        if _POSTGRES_UNSAFE_RUBRIC_CHARACTER.search(stripped) is not None:
+            raise ValueError(
+                "reference rubric scope must not contain PostgreSQL-unsafe NUL or surrogate characters"
+            )
+        return stripped
+
+    @model_validator(mode="after")
+    def _validate_nonempty_and_size(self) -> Self:
+        if not self.answer_components and self.scope is None:
+            raise ValueError("reference rubric must include answer_components or scope")
+        total_chars = sum(len(item) for item in self.answer_components) + (
+            len(self.scope) if self.scope is not None else 0
+        )
+        if total_chars > MAX_REFERENCE_RUBRIC_CHARS:
+            raise ValueError(
+                f"reference rubric ({total_chars} chars) exceeds maximum length of {MAX_REFERENCE_RUBRIC_CHARS}"
+            )
+        return self
+
+
+class _ReferenceAnswerBase(BaseModel):
+    model_config = ConfigDict(**{**COMMONS_STRICT_CONFIG, "str_strip_whitespace": False})
+
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     note: str | None = Field(
         default=None,
         max_length=80_000,
@@ -160,6 +231,17 @@ class ReferenceAnswer(_TextModel):
         if isinstance(value, list):
             return tuple(value)
         return value
+
+
+class PublicReferenceAnswer(_ReferenceAnswerBase):
+    """Rubric-free reference answer with an already-resolved opaque supplementary note."""
+
+
+class ReferenceAnswer(_ReferenceAnswerBase):
+    rubric: ReferenceAnswerRubric | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class Response(BaseModel):
@@ -266,10 +348,9 @@ class Response(BaseModel):
 def _normalize_response_note(value: str | None) -> str | None:
     if value is None:
         return None
-    stripped = value.strip()
-    if not stripped:
+    if not value.strip():
         raise ValueError("response note must not be blank")
-    return stripped
+    return value
 
 
 class ScorerReasoning(BaseModel):
@@ -575,6 +656,12 @@ class MinerTaskExecutionInput(BaseModel):
         return effective_task_timeout_seconds(self.timeout_seconds, fast=self.query.fast)
 
 
+class PublicMinerTask(MinerTaskExecutionInput):
+    """Public monitoring task carrying an already-projected rubric-free reference answer."""
+
+    reference_answer: PublicReferenceAnswer
+
+
 class MinerTask(MinerTaskExecutionInput):
     reference_answer: ReferenceAnswer
 
@@ -593,12 +680,16 @@ __all__ = [
     "FastScoreEvidence",
     "FastScoreExcessiveComponent",
     "FastScoreExpectedComponent",
+    "MAX_REFERENCE_RUBRIC_CHARS",
     "MINER_ATTRIBUTED_PAIR_ERROR_CODES",
     "MinerTask",
     "MinerTaskExecutionInput",
     "MinerTaskErrorCode",
+    "PublicMinerTask",
+    "PublicReferenceAnswer",
     "Query",
     "ReferenceAnswer",
+    "ReferenceAnswerRubric",
     "Response",
     "ScorerReasoning",
     "ScoreBreakdown",

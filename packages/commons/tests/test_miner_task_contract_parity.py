@@ -96,8 +96,9 @@ def test_response_contracts_share_answer_modes_with_distinct_citation_types() ->
 
 
 def test_response_contracts_share_optional_note_semantics() -> None:
-    assert CommonsResponse(text="hello", note="  qualification  ").note == "qualification"
-    assert MinerSdkResponse(text="hello", note="  qualification  ").note == "qualification"
+    indented = "    code()\n  qualification  "
+    assert CommonsResponse(text="hello", note=indented).note == indented
+    assert MinerSdkResponse(text="hello", note=indented).note == indented
     assert CommonsResponse(text="hello").model_dump(mode="json") == {"text": "hello", "citations": None}
 
     for model in (CommonsResponse, MinerSdkResponse):

@@ -21,7 +21,7 @@ from google.auth import exceptions as google_auth_errors
 from openai import APIConnectionError, APIStatusError
 from pydantic import ValidationError
 
-from harnyx_commons.domain.miner_task import Query, ReferenceAnswer, Response
+from harnyx_commons.domain.miner_task import Query, ReferenceAnswer, ReferenceAnswerRubric, Response
 from harnyx_commons.domain.tool_usage import ToolUsageSummary
 from harnyx_commons.domain.tool_usage_accounting import (
     known_zero_actual_cost_tool_usage,
@@ -51,7 +51,6 @@ from harnyx_commons.llm.schema import (
 from harnyx_commons.miner_task_fast_scoring import (
     FastJudgeAssessment,
     build_fast_judge_messages,
-    format_author_reference_note,
     validate_fast_judge_assessment,
 )
 from harnyx_commons.provider_evidence import ProviderEvidence
@@ -454,8 +453,8 @@ class GenerationAgentRunner:
             query=Query(text=draft.question),
             reference_answer=ReferenceAnswer(
                 text=draft.answer,
-                note=format_author_reference_note(
-                    answer_components=draft.answer_components,
+                rubric=ReferenceAnswerRubric(
+                    answer_components=tuple(draft.answer_components),
                     scope=draft.scope,
                 ),
             ),

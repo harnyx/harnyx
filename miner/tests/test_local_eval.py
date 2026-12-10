@@ -359,6 +359,9 @@ def _batch_detail(
 
 
 def test_load_batch_tasks_projects_monitoring_evaluation_stage() -> None:
+    from harnyx_commons.domain.miner_task import PublicMinerTask
+    from harnyx_commons.miner_task_fast_scoring import public_reference_answer
+
     tasks = (
         _task(uuid4(), "Qualifying task").model_copy(
             update={"timeout_seconds": 100, "query": Query(text="Question", fast=True)}
@@ -372,7 +375,100 @@ def test_load_batch_tasks_projects_monitoring_evaluation_stage() -> None:
         evaluation_stages=("qualifying", "main"),
     )
 
-    assert load_batch_tasks(detail) == tasks
+    expected = tuple(
+        PublicMinerTask(
+            task_id=task.task_id,
+            query=task.query,
+            reference_answer=public_reference_answer(task.reference_answer),
+            budget_usd=task.budget_usd,
+            timeout_seconds=task.timeout_seconds,
+        )
+        for task in tasks
+    )
+    assert load_batch_tasks(detail) == expected
+
+
+@pytest.mark.anyio
+async def test_local_eval_public_batch_preserves_header_shaped_prose_in_pairwise_and_fast_f1() -> None:
+    """Public monitoring prose shaped like a legacy header must stay opaque in both Pairwise and local Fast F1."""
+    from harnyx_commons.domain.miner_task import PublicMinerTask, PublicReferenceAnswer
+    from harnyx_commons.miner_task_scoring import EvaluationScoringService
+
+    literal_note = 'Scope: "the literal line in the source"'
+    pairwise_id = uuid4()
+    fast_id = uuid4()
+    detail = {
+        "batch": {
+            "tasks": [
+                {
+                    "task_id": str(pairwise_id),
+                    "query": {"text": "Explain the source.", "fast": False},
+                    "reference_answer": {"text": "Answer", "note": literal_note},
+                    "evaluation_stage": "main",
+                    "timeout_seconds": 300,
+                    "budget_usd": 0.5,
+                },
+                {
+                    "task_id": str(fast_id),
+                    "query": {"text": "Name the item.", "fast": True},
+                    "reference_answer": {"text": "Answer", "note": literal_note},
+                    "evaluation_stage": "qualifying",
+                    "timeout_seconds": 300,
+                    "budget_usd": 0.5,
+                },
+            ]
+        }
+    }
+    loaded_pairwise, loaded_fast = load_batch_tasks(detail)
+    assert isinstance(loaded_pairwise, PublicMinerTask)
+    assert isinstance(loaded_pairwise.reference_answer, PublicReferenceAnswer)
+    assert isinstance(loaded_fast, PublicMinerTask)
+    assert isinstance(loaded_fast.reference_answer, PublicReferenceAnswer)
+
+    captured_prompts: list[str] = []
+
+    class _CapturingProvider:
+        async def invoke(self, request: AbstractLlmRequest) -> LlmResponse:
+            user_text = request.messages[1].content[0].text  # type: ignore[union-attr]
+            captured_prompts.append(user_text)
+            if request.use_case == "miner_task_fast_correctness_judge":
+                return LlmResponse(
+                    id="fast-1",
+                    choices=(),
+                    usage=LlmUsage(),
+                    postprocessed={
+                        "expected_components": [{"component_id": "c1", "status": "correct"}],
+                        "excessive_components": [],
+                    },
+                )
+            return LlmResponse(
+                id="pair-1",
+                choices=(),
+                usage=LlmUsage(),
+                postprocessed={"preferred_position": "first"},
+            )
+
+    scoring = EvaluationScoringService(
+        llm_provider=_CapturingProvider(),  # type: ignore[arg-type]
+        config=EvaluationScoringConfig(provider="chutes", model="test"),
+    )
+    cand = Response(text="Answer", note=literal_note)
+
+    pair_result = await scoring.score(task=loaded_pairwise, response=cand)
+    assert pair_result.comparison_score == 0.5
+    for prompt in captured_prompts[:2]:
+        payload = json.loads(prompt[prompt.index('{\n  "query"') :])
+        assert payload["answers"][0]["note"] == literal_note
+        assert payload["answers"][1]["note"] == literal_note
+
+    captured_prompts.clear()
+    fast_result = await scoring.score(task=loaded_fast, response=cand)
+    assert fast_result.comparison_score == 1.0
+    assert len(captured_prompts) == 1
+    fast_payload = json.loads(captured_prompts[0].removeprefix("Payload:\n"))
+    assert "author_scope" not in fast_payload
+    assert "author_rubric_components" not in fast_payload
+    assert fast_payload["reference_note"] == literal_note
 
 
 def test_load_batch_tasks_still_requires_miner_task_fields() -> None:
@@ -617,9 +713,22 @@ class _FakeRuntime:
         batch_id,
         tasks: Sequence[MinerTask],
     ) -> ArtifactEvaluationOutcome:
+        from harnyx_commons.domain.miner_task import PublicMinerTask
+        from harnyx_commons.miner_task_fast_scoring import public_reference_answer
+
         self.calls.append((agent_source.decode("utf-8"), str(artifact.artifact_id)))
         assert batch_id == self._batch_id
-        assert tuple(tasks) == self._tasks
+        expected_tasks = tuple(
+            PublicMinerTask(
+                task_id=task.task_id,
+                query=task.query,
+                reference_answer=public_reference_answer(task.reference_answer),
+                budget_usd=task.budget_usd,
+                timeout_seconds=task.timeout_seconds,
+            )
+            for task in self._tasks
+        )
+        assert tuple(tasks) == expected_tasks
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         if self.progress_reporter is not None:

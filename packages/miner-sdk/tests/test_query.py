@@ -279,10 +279,10 @@ def test_response_rejects_text_longer_than_eighty_thousand_chars() -> None:
 
 
 def test_response_accepts_optional_note_beside_each_required_answer_mode() -> None:
-    prose = Response(text="answer", note="  Useful qualification.  ")
+    prose = Response(text="answer", note="    indented_code()\n  Useful qualification.  ")
     structured = Response(output={"answer": 42}, note="Useful structured correction.")
 
-    assert prose.note == "Useful qualification."
+    assert prose.note == "    indented_code()\n  Useful qualification.  "
     assert structured.note == "Useful structured correction."
     assert Response(text="answer").model_dump(mode="json") == {"text": "answer", "citations": None}
 

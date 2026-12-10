@@ -156,13 +156,13 @@ Body: [ReferenceSelectionRequest](#model-referenceselectionrequest)
 |  |  | `tool` | req | `string` (enum: [search_web, search_ai, fetch_page, embed_text, rerank, decision_query, llm_chat, test_tool, tooling_info]) |
 |  | `signature_hex` |  | req | `string` |
 |  | `signed_callback_path` |  | req | `string` |
-| `task` |  |  | req | [ReferenceSelectionRequestMinerTask](#model-referenceselectionrequestminertask) |
+| `task` |  |  | req | [ReferenceSelectionRequestReferenceSelectionTask](#model-referenceselectionrequestreferenceselectiontask) |
 |  | `budget_usd` |  | opt | `number` (default: 0.5) |
 |  | `query` |  | req | [ReferenceSelectionRequestQuery](#model-referenceselectionrequestquery) |
 |  |  | `fast` | opt | `boolean` (default: False) |
 |  |  | `output_schema` | opt | [ReferenceSelectionRequestJsonObject](#model-referenceselectionrequestjsonobject) (nullable) |
 |  |  | `text` | req | `string` |
-|  | `reference_answer` |  | req | [ReferenceSelectionRequestReferenceAnswer](#model-referenceselectionrequestreferenceanswer) |
+|  | `reference_answer` |  | req | [ReferenceSelectionRequestPublicReferenceAnswer](#model-referenceselectionrequestpublicreferenceanswer) |
 |  |  | `citations` | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
 |  |  | `note` | opt | `string` (nullable) |
 |  |  | `text` | req | `string` |
@@ -1870,13 +1870,13 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 |  |  | `tool` | req | `string` (enum: [search_web, search_ai, fetch_page, embed_text, rerank, decision_query, llm_chat, test_tool, tooling_info]) |
 |  | `signature_hex` |  | req | `string` |
 |  | `signed_callback_path` |  | req | `string` |
-| `task` |  |  | req | [ReferenceSelectionRequestMinerTask](#model-referenceselectionrequestminertask) |
+| `task` |  |  | req | [ReferenceSelectionRequestReferenceSelectionTask](#model-referenceselectionrequestreferenceselectiontask) |
 |  | `budget_usd` |  | opt | `number` (default: 0.5) |
 |  | `query` |  | req | [ReferenceSelectionRequestQuery](#model-referenceselectionrequestquery) |
 |  |  | `fast` | opt | `boolean` (default: False) |
 |  |  | `output_schema` | opt | [ReferenceSelectionRequestJsonObject](#model-referenceselectionrequestjsonobject) (nullable) |
 |  |  | `text` | req | `string` |
-|  | `reference_answer` |  | req | [ReferenceSelectionRequestReferenceAnswer](#model-referenceselectionrequestreferenceanswer) |
+|  | `reference_answer` |  | req | [ReferenceSelectionRequestPublicReferenceAnswer](#model-referenceselectionrequestpublicreferenceanswer) |
 |  |  | `citations` | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
 |  |  | `note` | opt | `string` (nullable) |
 |  |  | `text` | req | `string` |
@@ -1899,7 +1899,7 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
       "$ref": "#/components/schemas/ReferenceSelectionRequestEndpointAnswer"
     },
     "task": {
-      "$ref": "#/components/schemas/ReferenceSelectionRequestMinerTask"
+      "$ref": "#/components/schemas/ReferenceSelectionRequestReferenceSelectionTask"
     }
   },
   "required": [
@@ -2242,25 +2242,20 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 
 </details>
 
-<a id="model-referenceselectionrequestminertask"></a>
-### Model: ReferenceSelectionRequestMinerTask
+<a id="model-referenceselectionrequestpublicreferenceanswer"></a>
+### Model: ReferenceSelectionRequestPublicReferenceAnswer
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
-| `budget_usd` |  |  | opt | `number` (default: 0.5) |
-| `query` |  |  | req | [ReferenceSelectionRequestQuery](#model-referenceselectionrequestquery) |
-|  | `fast` |  | opt | `boolean` (default: False) |
-|  | `output_schema` |  | opt | [ReferenceSelectionRequestJsonObject](#model-referenceselectionrequestjsonobject) (nullable) |
-|  | `text` |  | req | `string` |
-| `reference_answer` |  |  | req | [ReferenceSelectionRequestReferenceAnswer](#model-referenceselectionrequestreferenceanswer) |
-|  | `citations` |  | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
-|  |  | `excerpts` | opt | array[[ReferenceSelectionRequestCitationExcerpt](#model-referenceselectionrequestcitationexcerpt)] (default: []) |
-|  |  | `title` | opt | `string` (nullable) |
-|  |  | `url` | req | `string` |
-|  | `note` |  | opt | `string` (nullable) |
-|  | `text` |  | req | `string` |
-| `task_id` |  |  | req | `string` (format: uuid) |
-| `timeout_seconds` |  |  | opt | `integer` (default: 300) |
+| `citations` |  |  | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
+|  | `excerpts` |  | opt | array[[ReferenceSelectionRequestCitationExcerpt](#model-referenceselectionrequestcitationexcerpt)] (default: []) |
+|  |  | `end` | opt | `integer` (nullable) |
+|  |  | `start` | opt | `integer` (nullable) |
+|  |  | `text` | req | `string` |
+|  | `title` |  | opt | `string` (nullable) |
+|  | `url` |  | req | `string` |
+| `note` |  |  | opt | `string` (nullable) |
+| `text` |  |  | req | `string` |
 
 <details>
 <summary>JSON schema</summary>
@@ -2268,37 +2263,55 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 ```json
 {
   "additionalProperties": false,
+  "description": "Rubric-free reference answer with an already-resolved opaque supplementary note.",
   "properties": {
-    "budget_usd": {
-      "default": 0.5,
-      "minimum": 0.0,
-      "title": "Budget Usd",
-      "type": "number"
+    "citations": {
+      "anyOf": [
+        {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReferenceSelectionRequestAnswerCitation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Hydrated submitted citation positions in order. Miners submit only non-null CitationRef entries. An AnswerCitation means that the submitted position resolved to authoritative public evidence; null means that the submitted position could not be resolved or hydrated. A null provides no factual support, and submitted positions are never deleted, renumbered, or remapped.",
+      "title": "Citations"
     },
-    "query": {
-      "$ref": "#/components/schemas/ReferenceSelectionRequestQuery"
+    "note": {
+      "anyOf": [
+        {
+          "maxLength": 80000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional public supplementary content that may explain, qualify, support, or correct the required answer. It cannot replace or repair a missing or invalid answer. Factual claims use the same citations array.",
+      "title": "Note"
     },
-    "reference_answer": {
-      "$ref": "#/components/schemas/ReferenceSelectionRequestReferenceAnswer"
-    },
-    "task_id": {
-      "format": "uuid",
-      "title": "Task Id",
+    "text": {
+      "minLength": 1,
+      "title": "Text",
       "type": "string"
-    },
-    "timeout_seconds": {
-      "default": 300,
-      "exclusiveMinimum": 0,
-      "title": "Timeout Seconds",
-      "type": "integer"
     }
   },
   "required": [
-    "task_id",
-    "query",
-    "reference_answer"
+    "text"
   ],
-  "title": "MinerTask",
+  "title": "PublicReferenceAnswer",
   "type": "object"
 }
 ```
@@ -2354,20 +2367,25 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 
 </details>
 
-<a id="model-referenceselectionrequestreferenceanswer"></a>
-### Model: ReferenceSelectionRequestReferenceAnswer
+<a id="model-referenceselectionrequestreferenceselectiontask"></a>
+### Model: ReferenceSelectionRequestReferenceSelectionTask
 
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
-| `citations` |  |  | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
-|  | `excerpts` |  | opt | array[[ReferenceSelectionRequestCitationExcerpt](#model-referenceselectionrequestcitationexcerpt)] (default: []) |
-|  |  | `end` | opt | `integer` (nullable) |
-|  |  | `start` | opt | `integer` (nullable) |
-|  |  | `text` | req | `string` |
-|  | `title` |  | opt | `string` (nullable) |
-|  | `url` |  | req | `string` |
-| `note` |  |  | opt | `string` (nullable) |
-| `text` |  |  | req | `string` |
+| `budget_usd` |  |  | opt | `number` (default: 0.5) |
+| `query` |  |  | req | [ReferenceSelectionRequestQuery](#model-referenceselectionrequestquery) |
+|  | `fast` |  | opt | `boolean` (default: False) |
+|  | `output_schema` |  | opt | [ReferenceSelectionRequestJsonObject](#model-referenceselectionrequestjsonobject) (nullable) |
+|  | `text` |  | req | `string` |
+| `reference_answer` |  |  | req | [ReferenceSelectionRequestPublicReferenceAnswer](#model-referenceselectionrequestpublicreferenceanswer) |
+|  | `citations` |  | opt | array[[ReferenceSelectionRequestAnswerCitation](#model-referenceselectionrequestanswercitation) (nullable)] (nullable) |
+|  |  | `excerpts` | opt | array[[ReferenceSelectionRequestCitationExcerpt](#model-referenceselectionrequestcitationexcerpt)] (default: []) |
+|  |  | `title` | opt | `string` (nullable) |
+|  |  | `url` | req | `string` |
+|  | `note` |  | opt | `string` (nullable) |
+|  | `text` |  | req | `string` |
+| `task_id` |  |  | req | `string` (format: uuid) |
+| `timeout_seconds` |  |  | opt | `integer` (default: 300) |
 
 <details>
 <summary>JSON schema</summary>
@@ -2375,54 +2393,38 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 ```json
 {
   "additionalProperties": false,
+  "description": "Pairwise reference-selection task carrying an already-projected opaque reference answer.",
   "properties": {
-    "citations": {
-      "anyOf": [
-        {
-          "items": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ReferenceSelectionRequestAnswerCitation"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "type": "array"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Hydrated submitted citation positions in order. Miners submit only non-null CitationRef entries. An AnswerCitation means that the submitted position resolved to authoritative public evidence; null means that the submitted position could not be resolved or hydrated. A null provides no factual support, and submitted positions are never deleted, renumbered, or remapped.",
-      "title": "Citations"
+    "budget_usd": {
+      "default": 0.5,
+      "minimum": 0.0,
+      "title": "Budget Usd",
+      "type": "number"
     },
-    "note": {
-      "anyOf": [
-        {
-          "maxLength": 80000,
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Optional public supplementary content that may explain, qualify, support, or correct the required answer. It cannot replace or repair a missing or invalid answer. Factual claims use the same citations array.",
-      "title": "Note"
+    "query": {
+      "$ref": "#/components/schemas/ReferenceSelectionRequestQuery"
     },
-    "text": {
-      "minLength": 1,
-      "title": "Text",
+    "reference_answer": {
+      "$ref": "#/components/schemas/ReferenceSelectionRequestPublicReferenceAnswer"
+    },
+    "task_id": {
+      "format": "uuid",
+      "title": "Task Id",
       "type": "string"
+    },
+    "timeout_seconds": {
+      "default": 300,
+      "exclusiveMinimum": 0,
+      "title": "Timeout Seconds",
+      "type": "integer"
     }
   },
   "required": [
-    "text"
+    "task_id",
+    "query",
+    "reference_answer"
   ],
-  "title": "ReferenceAnswer",
+  "title": "ReferenceSelectionTask",
   "type": "object"
 }
 ```

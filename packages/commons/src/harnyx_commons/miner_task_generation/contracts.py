@@ -12,11 +12,16 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from harnyx_commons.application.miner_response_hydration import MAX_CITATION_REFS
-from harnyx_commons.domain.miner_task import AnswerCitation, MinerTask, ReferenceAnswer
+from harnyx_commons.domain.miner_task import (
+    AnswerCitation,
+    MinerTask,
+    ReferenceAnswer,
+    ReferenceAnswerRubric,
+)
 from harnyx_commons.domain.shared_config import COMMONS_STRICT_CONFIG
 from harnyx_commons.domain.tool_usage import ToolUsageSummary
 from harnyx_commons.domain.tool_usage_accounting import known_zero_actual_cost_tool_usage
-from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment, format_author_reference_note
+from harnyx_commons.miner_task_fast_scoring import FastJudgeAssessment
 from harnyx_commons.miner_task_generation.input_buffers import CandidateInputBuffers
 from harnyx_commons.provider_evidence import ProviderEvidence
 
@@ -114,9 +119,9 @@ class QuestionDraft(BaseModel):
         return [value.strip() for value in values]
 
     @model_validator(mode="after")
-    def _validate_author_rubric_header_size(self) -> QuestionDraft:
-        format_author_reference_note(
-            answer_components=self.answer_components,
+    def _validate_author_rubric_size(self) -> QuestionDraft:
+        ReferenceAnswerRubric(
+            answer_components=tuple(self.answer_components),
             scope=self.scope,
         )
         return self

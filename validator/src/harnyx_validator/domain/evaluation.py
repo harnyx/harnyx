@@ -13,8 +13,10 @@ from harnyx_commons.domain.miner_task import (
     EvaluationError,
     MinerTask,
     MinerTaskErrorCode,
+    PublicReferenceAnswer,
     Query,
     ReferenceAnswer,
+    ReferenceAnswerRubric,
     Response,
     ScoreBreakdown,
 )
@@ -55,8 +57,10 @@ __all__ = [
     "EvaluationError",
     "MinerTask",
     "MinerTaskRun",
+    "PublicReferenceAnswer",
     "Query",
     "ReferenceAnswer",
+    "ReferenceAnswerRubric",
     "Response",
     "ScoreBreakdown",
 ]

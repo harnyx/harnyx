@@ -28,6 +28,7 @@ from harnyx_commons.domain.miner_task import (
     MinerTask,
     MinerTaskErrorCode,
     MinerTaskExecutionInput,
+    PublicMinerTask,
     is_delivery_disqualifying_validator_pair_error,
 )
 from harnyx_commons.domain.session import SessionStatus
@@ -469,7 +470,7 @@ class EvaluationRunner:
         *,
         batch_id: UUID,
         artifact: ScriptArtifactSpec,
-        tasks: Sequence[MinerTask],
+        tasks: Sequence[MinerTask | PublicMinerTask],
         orchestrator: TaskRunOrchestrator,
     ) -> ArtifactEvaluationOutcome:
         return await self.evaluate_artifact_with_state(
@@ -1429,7 +1430,7 @@ class EvaluationRunner:
         *,
         batch_id: UUID,
         artifact: ScriptArtifactSpec,
-        tasks: Sequence[MinerTask],
+        tasks: Sequence[MinerTask | PublicMinerTask],
         orchestrator: TaskRunOrchestrator,
         earlier_submissions: tuple[MinerTaskRunSubmission, ...] = (),
         task_session_limiter: TaskSessionLimiter | None = None,
@@ -1443,7 +1444,7 @@ class EvaluationRunner:
         dispatch = _ArtifactDispatchState(
             submissions_by_index=[None] * len(indexed_tasks),
         )
-        pending_tasks: asyncio.Queue[tuple[int, MinerTask]] = asyncio.Queue()
+        pending_tasks: asyncio.Queue[tuple[int, MinerTask | PublicMinerTask]] = asyncio.Queue()
         for indexed_task in indexed_tasks:
             pending_tasks.put_nowait(indexed_task)
 
@@ -1501,7 +1502,7 @@ class EvaluationRunner:
         batch_id: UUID,
         artifact: ScriptArtifactSpec,
         orchestrator: TaskRunOrchestrator,
-        pending_tasks: asyncio.Queue[tuple[int, MinerTask]],
+        pending_tasks: asyncio.Queue[tuple[int, MinerTask | PublicMinerTask]],
         dispatch: _ArtifactDispatchState,
         task_session_limiter: TaskSessionLimiter | None = None,
     ) -> None:
@@ -1589,7 +1590,7 @@ class EvaluationRunner:
         *,
         batch_id: UUID,
         artifact: ScriptArtifactSpec,
-        task: MinerTask,
+        task: MinerTask | PublicMinerTask,
         orchestrator: TaskRunOrchestrator,
     ) -> TaskAttemptDecision:
         session_started_at = time.monotonic()
@@ -1789,7 +1790,7 @@ class EvaluationRunner:
         *,
         batch_id: UUID,
         artifact: ScriptArtifactSpec,
-        task: MinerTask,
+        task: MinerTask | PublicMinerTask,
         issued: SessionIssued,
         orchestrator: TaskRunOrchestrator,
         final_attempt: bool,

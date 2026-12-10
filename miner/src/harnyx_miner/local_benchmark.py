@@ -20,6 +20,7 @@ from harnyx_commons.domain.miner_task import (
     DEFAULT_MINER_TASK_BUDGET_USD,
     MinerTask,
     MinerTaskScoringContract,
+    PublicMinerTask,
     Query,
     ReferenceAnswer,
     Response,
@@ -190,7 +191,7 @@ class _InvocationOnlyScoringService(EvaluationScoringService):
     async def score(
         self,
         *,
-        task: MinerTask,
+        task: MinerTask | PublicMinerTask,
         response: Response,
         scoring_contract: MinerTaskScoringContract = "native-v1",
     ) -> ScoreBreakdown:

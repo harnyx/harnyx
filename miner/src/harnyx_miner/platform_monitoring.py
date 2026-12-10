@@ -4,13 +4,16 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import TypeVar, cast
 from uuid import UUID
 
 import httpx
 
-from harnyx_commons.domain.miner_task import MinerTask
+from harnyx_commons.domain.miner_task import MinerTask, PublicMinerTask
+from harnyx_commons.miner_task_fast_scoring import public_reference_answer
 from harnyx_miner.env import load_public_env
+
+_TaskT = TypeVar("_TaskT", MinerTask, PublicMinerTask)
 
 _QueryParamValue = str | int | float | None
 
@@ -76,21 +79,32 @@ class SelectedBatchContext:
     recorded_results: RecordedBatchResultsSnapshot
 
 
-def load_batch_tasks(detail: Mapping[str, object]) -> tuple[MinerTask, ...]:
+def load_batch_tasks(detail: Mapping[str, object]) -> tuple[PublicMinerTask, ...]:
     batch = _require_mapping(detail.get("batch"), label="batch detail batch")
     raw_tasks = _require_sequence(batch.get("tasks"), label="batch tasks")
-    parsed: list[MinerTask] = []
+    parsed: list[PublicMinerTask] = []
     for raw_task in raw_tasks:
-        if isinstance(raw_task, MinerTask):
+        if isinstance(raw_task, PublicMinerTask):
             parsed.append(raw_task)
+            continue
+        if isinstance(raw_task, MinerTask):
+            parsed.append(
+                PublicMinerTask(
+                    task_id=raw_task.task_id,
+                    query=raw_task.query,
+                    reference_answer=public_reference_answer(raw_task.reference_answer),
+                    budget_usd=raw_task.budget_usd,
+                    timeout_seconds=raw_task.timeout_seconds,
+                )
+            )
             continue
         miner_task_payload = dict(_require_mapping(raw_task, label="batch task"))
         miner_task_payload.pop("evaluation_stage", None)
-        parsed.append(MinerTask.model_validate_json(json.dumps(miner_task_payload)))
+        parsed.append(PublicMinerTask.model_validate_json(json.dumps(miner_task_payload)))
     return tuple(parsed)
 
 
-def select_batch_tasks(tasks: tuple[MinerTask, ...], *, task_id: UUID | None) -> tuple[MinerTask, ...]:
+def select_batch_tasks(tasks: tuple[_TaskT, ...], *, task_id: UUID | None) -> tuple[_TaskT, ...]:
     if task_id is None:
         return tasks
     selected = tuple(task for task in tasks if task.task_id == task_id)

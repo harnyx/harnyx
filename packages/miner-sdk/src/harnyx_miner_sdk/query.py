@@ -152,10 +152,9 @@ class Response(BaseModel):
     def validate_note(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        stripped = value.strip()
-        if not stripped:
+        if not value.strip():
             raise ValueError("response note must not be blank")
-        return stripped
+        return value
 
     @model_validator(mode="after")
     def validate_total_evidence_segments(self) -> Self:

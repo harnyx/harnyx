@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -13,8 +14,10 @@ from harnyx_commons.domain.miner_task import (
     FastScoreEvidence,
     FastScoreExcessiveComponent,
     FastScoreExpectedComponent,
+    PublicReferenceAnswer,
     Query,
     ReferenceAnswer,
+    ReferenceAnswerRubric,
     Response,
 )
 from harnyx_commons.llm.json_utils import pydantic_postprocessor
@@ -30,6 +33,7 @@ _AUTHOR_SCOPE_PREFIX = "Scope:"
 _SUPPLEMENTARY_BOUNDARY_LINE_1 = "---"
 _SUPPLEMENTARY_BOUNDARY_LINE_2 = "Supplementary reference note:"
 _SUPPLEMENTARY_BOUNDARY_HEADER = f"{_SUPPLEMENTARY_BOUNDARY_LINE_1}\n{_SUPPLEMENTARY_BOUNDARY_LINE_2}"
+_ISOLATED_UTF16_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 _FAST_JUDGE_MODEL_CONFIG = ConfigDict(
     extra="forbid",
@@ -235,18 +239,26 @@ def _parse_canonical_tail(note: str, header_end: int) -> tuple[bool, str | None]
     return True, supp if supp.strip() else None
 
 
-def parse_reference_note(note: str | None) -> ParsedReferenceNote:
-    """Split canonical JSON author rubric/scope from supplementary text; legacy notes pass through verbatim."""
+def _escape_isolated_surrogates(text: str) -> str:
+    """Escape isolated UTF-16 surrogates so JSON prompts remain UTF-8 / HTTPX serializable."""
+    return _ISOLATED_UTF16_SURROGATE_RE.sub(
+        lambda match: f"\\u{ord(match.group(0)):04x}",
+        text,
+    )
+
+
+def _parse_reference_note_with_header(note: str | None) -> tuple[ParsedReferenceNote, str | None]:
+    """Parse canonical JSON author rubric/scope and return the verbatim source header when present."""
     if note is None or not note.strip():
-        return ParsedReferenceNote()
+        return ParsedReferenceNote(), None
 
     is_boundary, supp_pos = _match_supplementary_boundary(note, 0)
     if is_boundary:
         supp = note[supp_pos:]
-        return ParsedReferenceNote(supplementary_note=supp if supp.strip() else None)
+        return ParsedReferenceNote(supplementary_note=supp if supp.strip() else None), None
 
     start = _skip_blank_lines(note, 0)
-    line1, pos1, _ = _next_line(note, start)
+    line1, pos1, eol1 = _next_line(note, start)
     first_stripped = line1.strip(" \t")
 
     if first_stripped.startswith(_AUTHOR_COMPONENTS_PREFIX):
@@ -254,21 +266,27 @@ def parse_reference_note(note: str | None) -> ParsedReferenceNote:
         if json_components is not None:
             scope: str | None = None
             header_end = pos1
+            header_eol = eol1
             if pos1 < len(note):
-                line2, pos2, _ = _next_line(note, pos1)
+                line2, pos2, eol2 = _next_line(note, pos1)
                 second_stripped = line2.strip(" \t")
                 if second_stripped.startswith(_AUTHOR_SCOPE_PREFIX):
                     parsed_scope = _parse_json_string(second_stripped.removeprefix(_AUTHOR_SCOPE_PREFIX))
                     if parsed_scope is None:
-                        return ParsedReferenceNote(supplementary_note=note)
+                        return ParsedReferenceNote(supplementary_note=note), None
                     scope = parsed_scope or None
                     header_end = pos2
+                    header_eol = eol2
             valid_tail, supp = _parse_canonical_tail(note, header_end)
             if valid_tail:
-                return ParsedReferenceNote(
-                    author_rubric_components=json_components,
-                    author_scope=scope,
-                    supplementary_note=supp,
+                raw_header = note[start : header_end - len(header_eol)]
+                return (
+                    ParsedReferenceNote(
+                        author_rubric_components=json_components,
+                        author_scope=scope,
+                        supplementary_note=supp,
+                    ),
+                    raw_header,
                 )
 
     if first_stripped.startswith(_AUTHOR_SCOPE_PREFIX):
@@ -276,14 +294,24 @@ def parse_reference_note(note: str | None) -> ParsedReferenceNote:
         if parsed_scope is not None:
             valid_tail, supp = _parse_canonical_tail(note, pos1)
             if valid_tail:
-                return ParsedReferenceNote(
-                    author_rubric_components=(),
-                    author_scope=parsed_scope or None,
-                    supplementary_note=supp,
+                raw_header = note[start : pos1 - len(eol1)]
+                return (
+                    ParsedReferenceNote(
+                        author_rubric_components=(),
+                        author_scope=parsed_scope or None,
+                        supplementary_note=supp,
+                    ),
+                    raw_header if parsed_scope else None,
                 )
 
     # Pre-PR legacy plain-text or unstructured note: pass through verbatim without heuristic parsing.
-    return ParsedReferenceNote(supplementary_note=note)
+    return ParsedReferenceNote(supplementary_note=note), None
+
+
+def parse_reference_note(note: str | None) -> ParsedReferenceNote:
+    """Split canonical JSON author rubric/scope from supplementary text; legacy notes pass through verbatim."""
+    parsed, _ = _parse_reference_note_with_header(note)
+    return parsed
 
 
 def _encode_canonical_author_header(
@@ -344,14 +372,11 @@ def merge_hydrated_reference_note(
     max_length: int = MAX_REFERENCE_NOTE_CHARS,
 ) -> str | None:
     """Preserve canonical author rubric/scope intact and isolate opaque endpoint prose behind the boundary."""
-    original = parse_reference_note(original_note)
+    original, raw_header = _parse_reference_note_with_header(original_note)
     has_author_header = bool(original.author_rubric_components) or original.author_scope is not None
 
     if has_author_header:
-        header = _encode_canonical_author_header(
-            answer_components=original.author_rubric_components,
-            scope=original.author_scope,
-        )
+        header = raw_header
         assert header is not None
         if len(header) > max_length:
             raise ValueError(
@@ -359,7 +384,8 @@ def merge_hydrated_reference_note(
             )
         if candidate_note is None or not candidate_note.strip():
             return header
-        prefix = f"{header}\n\n{_SUPPLEMENTARY_BOUNDARY_HEADER}\n"
+        line_sep = "\r\n\n" if header.endswith("\r") else "\n\n"
+        prefix = f"{header}{line_sep}{_SUPPLEMENTARY_BOUNDARY_HEADER}\n"
         remaining = max_length - len(prefix)
         if remaining <= 0:
             return header
@@ -437,41 +463,114 @@ class FastJudgeMessages:
     expected_component_ids: tuple[str, ...] = ()
 
 
+def extract_reference_rubric_and_note(
+    reference_answer: ReferenceAnswer | PublicReferenceAnswer,
+    *,
+    allow_legacy_note_fallback: bool = True,
+) -> tuple[tuple[str, ...], str | None, str | None]:
+    """Extract raw ``(answer_components, scope, clean_note)`` without storage-layer validation.
+
+    - ``PublicReferenceAnswer`` is already projected and opaque: never parsed as a legacy rubric.
+    - Dedicated ``ReferenceAnswer.rubric`` takes precedence and treats ``note`` as pure prose.
+    - Legacy ``ReferenceAnswer(rubric=None)`` parses Format 3 headers only when
+      ``allow_legacy_note_fallback`` is enabled, without rejecting Postgres-unsafe escapes on
+      read-only consumers (monitoring, Pairwise rendering, raw legacy F1).
+    """
+    if isinstance(reference_answer, PublicReferenceAnswer):
+        return (), None, reference_answer.note
+    if reference_answer.rubric is not None:
+        return (
+            reference_answer.rubric.answer_components,
+            reference_answer.rubric.scope,
+            reference_answer.note,
+        )
+    if not allow_legacy_note_fallback:
+        return (), None, reference_answer.note
+    parsed = parse_reference_note(reference_answer.note)
+    return parsed.author_rubric_components, parsed.author_scope, parsed.supplementary_note
+
+
+def resolve_reference_rubric_and_note(
+    reference_answer: ReferenceAnswer,
+    *,
+    allow_legacy_note_fallback: bool = True,
+) -> tuple[ReferenceAnswerRubric | None, str | None]:
+    """Return validated storage-representable rubric and clean supplementary note.
+
+    When dedicated ``reference_answer.rubric`` is present, ``reference_answer.note``
+    is treated as pure supplementary prose and never parsed as a rubric header.
+    Only pre-cutover rows with ``rubric=None`` fall back to ``parse_reference_note``
+    when ``allow_legacy_note_fallback`` is enabled.
+    """
+    if reference_answer.rubric is not None:
+        return reference_answer.rubric, reference_answer.note
+    components, scope, clean_note = extract_reference_rubric_and_note(
+        reference_answer,
+        allow_legacy_note_fallback=allow_legacy_note_fallback,
+    )
+    if components or scope is not None:
+        return (
+            ReferenceAnswerRubric(
+                answer_components=components,
+                scope=scope,
+            ),
+            clean_note,
+        )
+    return None, clean_note
+
+
+def public_reference_answer(reference_answer: ReferenceAnswer | PublicReferenceAnswer) -> PublicReferenceAnswer:
+    """Project a raw ReferenceAnswer once into a rubric-free opaque-note PublicReferenceAnswer."""
+    if isinstance(reference_answer, PublicReferenceAnswer):
+        return reference_answer
+    _, _, clean_note = extract_reference_rubric_and_note(reference_answer)
+    return PublicReferenceAnswer(
+        text=reference_answer.text,
+        note=clean_note,
+        citations=reference_answer.citations,
+    )
+
+
 def build_fast_judge_messages(
     *,
     query: Query,
-    reference_answer: ReferenceAnswer,
+    reference_answer: ReferenceAnswer | PublicReferenceAnswer,
     miner_response: Response,
+    allow_legacy_reference_note_fallback: bool = True,
 ) -> FastJudgeMessages:
     """Build authoritative instructions and a separate citation-free payload."""
 
-    parsed_note = parse_reference_note(reference_answer.note)
-    expected_component_ids = tuple(
-        f"c{index}" for index in range(1, len(parsed_note.author_rubric_components) + 1)
+    rubric_components, rubric_scope, reference_note = extract_reference_rubric_and_note(
+        reference_answer,
+        allow_legacy_note_fallback=allow_legacy_reference_note_fallback,
     )
+    expected_component_ids = tuple(
+        f"c{index}" for index in range(1, len(rubric_components) + 1)
+    )
+    miner_note = None if miner_response.note is None else miner_response.note.strip()
     payload: dict[str, object] = {
         "query": query.text,
         "reference_answer": reference_answer.text,
-        "reference_note": parsed_note.supplementary_note,
+        "reference_note": reference_note,
         "miner_answer": miner_response.answer_text,
-        "miner_note": miner_response.note,
+        "miner_note": miner_note,
     }
-    if parsed_note.author_rubric_components:
+    if rubric_components:
         payload["author_rubric_components"] = [
             {"component_id": component_id, "requirement": requirement}
             for component_id, requirement in zip(
                 expected_component_ids,
-                parsed_note.author_rubric_components,
+                rubric_components,
                 strict=True,
             )
         ]
-    if parsed_note.author_scope is not None:
-        payload["author_scope"] = parsed_note.author_scope
+    if rubric_scope is not None:
+        payload["author_scope"] = rubric_scope
     if query.output_schema is not None:
         payload["output_contract"] = query.output_schema
     return FastJudgeMessages(
         system_prompt=FAST_JUDGE_SYSTEM_PROMPT,
-        user_prompt="Payload:\n" + json.dumps(payload, ensure_ascii=False, indent=2),
+        user_prompt="Payload:\n" + _escape_isolated_surrogates(json.dumps(payload, ensure_ascii=False, indent=2)),
         expected_component_ids=expected_component_ids,
     )
 
@@ -641,9 +740,12 @@ __all__ = [
     "build_fast_judge_messages",
     "build_fast_score_evidence",
     "calculate_fast_f1",
+    "extract_reference_rubric_and_note",
     "fast_judge_postprocessor",
     "format_author_reference_note",
     "merge_hydrated_reference_note",
     "parse_reference_note",
+    "public_reference_answer",
+    "resolve_reference_rubric_and_note",
     "validate_fast_judge_assessment",
 ]

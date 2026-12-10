@@ -15,6 +15,7 @@ from harnyx_commons.domain.miner_task import (
     MinerTask,
     Query,
     ReferenceAnswer,
+    ReferenceAnswerRubric,
     Response,
     ScorerReasoning,
 )
@@ -1361,6 +1362,46 @@ def test_structured_string_renders_as_json_string_not_legacy_text() -> None:
     )
 
     assert rendered["answer_text"] == '"structured string"'
+
+
+def test_pairwise_render_omits_dedicated_rubric_and_strips_legacy_headers_for_exact_parity() -> None:
+    """Pairwise rendering must never leak dedicated rubric or legacy Format 3 headers."""
+    report = "Detailed research report [[1]]."
+    miner_response = Response(output={"capital": "Paris"}, note=report)
+    clean_reference = ReferenceAnswer(
+        text='{"capital":"Paris"}',
+        note=report,
+        rubric=ReferenceAnswerRubric(answer_components=("Paris",), scope="English name"),
+    )
+    legacy_header_only_reference = ReferenceAnswer(
+        text="Paris",
+        note='Required final-answer components: ["Paris"]\nScope: "English name"',
+    )
+    legacy_structured_reference = ReferenceAnswer(
+        text='{"capital":"Paris"}',
+        note=(
+            'Required final-answer components: ["Paris"]\nScope: "English name"\n\n'
+            f"---\nSupplementary reference note:\n{report}"
+        ),
+    )
+
+    rendered_miner = miner_task_scoring._render_answer_for_judge(position="first", answer=miner_response)
+    rendered_clean_ref = miner_task_scoring._render_answer_for_judge(position="first", answer=clean_reference)
+    rendered_legacy_structured = miner_task_scoring._render_answer_for_judge(
+        position="first", answer=legacy_structured_reference
+    )
+    assert rendered_clean_ref == rendered_miner
+    assert rendered_legacy_structured == rendered_miner
+    assert "rubric" not in rendered_clean_ref
+
+    rendered_plain_miner = miner_task_scoring._render_answer_for_judge(
+        position="second", answer=Response(text="Paris")
+    )
+    rendered_legacy_plain = miner_task_scoring._render_answer_for_judge(
+        position="second", answer=legacy_header_only_reference
+    )
+    assert rendered_legacy_plain == rendered_plain_miner
+    assert rendered_legacy_plain["note"] is None
 
 
 async def test_scoring_requests_enforce_separate_first_output_and_total_limits() -> None:
