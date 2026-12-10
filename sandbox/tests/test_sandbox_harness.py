@@ -250,6 +250,28 @@ async def test_worker_output_reader_yields_while_pipe_remains_readable(
         pipe.close_write()
 
 
+async def test_output_teardown_unregisters_reader_before_queued_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipe = WorkerOutputPipe.open()
+    reader = WorkerOutputReader(pipe=pipe, payload={"headers": {}, "entrypoint_name": "probe"}, stream="stdout")
+    loop = asyncio.get_running_loop()
+    registered = loop.create_future()
+    monkeypatch.setattr(loop, "add_reader", lambda fd, callback: registered.set_result(callback))
+    unregister = Mock(wraps=loop.remove_reader)
+    monkeypatch.setattr(loop, "remove_reader", unregister)
+    task = asyncio.create_task(reader.wait())
+    try:
+        callback = await registered
+        fd = pipe.read_fd
+        reader.close()
+        callback()
+        await asyncio.wait_for(task, timeout=1)
+        unregister.assert_called_once_with(fd)
+        assert pipe.read_fd == -1
+    finally:
+        reader.close()
+        pipe.close_write()
+
+
 def test_worker_output_reader_keeps_one_continuation_during_repeated_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

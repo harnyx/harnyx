@@ -152,6 +152,8 @@ class WorkerOutputReader:
         self._continuation_scheduled = False
 
     async def wait(self) -> None:
+        if self._closed:
+            return
         loop = asyncio.get_running_loop()
         self._loop = loop
         self._future = loop.create_future()
@@ -169,6 +171,8 @@ class WorkerOutputReader:
             with contextlib.suppress(Exception):
                 self._loop.remove_reader(self._pipe.read_fd)
         self._pipe.close_read()
+        if self._future is not None and not self._future.done():
+            self._future.set_result(None)
 
     def _output_ready(self) -> None:
         if self._closed:
@@ -922,15 +926,11 @@ class SandboxHarness:
             try:
                 workspace = self._prepare_workspace(admission)
                 for pipe, stream in ((stdout, "stdout"), (stderr, "stderr")):
-                    outputs.append(
-                        asyncio.create_task(
-                            WorkerOutputReader(
-                                pipe=pipe,
-                                payload={"headers": headers, "entrypoint_name": request.entrypoint},
-                                stream=stream,
-                            ).wait()
-                        )
+                    reader = WorkerOutputReader(
+                        pipe=pipe, payload={"headers": headers, "entrypoint_name": request.entrypoint}, stream=stream
                     )
+                    resources.callback(reader.close)
+                    outputs.append(asyncio.create_task(reader.wait()))
                 proxy = self._tool_factory(config, headers) if self._tool_factory else None
                 await compiler.fork(
                     admission.reservation_id,
