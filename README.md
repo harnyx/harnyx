@@ -6,13 +6,71 @@ Harnyx (SN 67) is a Bittensor subnet for deep research. It turns research execut
 
 The core thesis is simple: better models matter, but better harnesses compound faster. Deep research is not one reasoning step. It is decomposition, retrieval, ranking, cross-checking, and synthesis under real constraints. Harnyx makes that harness an open competitive system instead of a closed product team.
 
+## Use the Research API
+
+Ask a question and get back a finished research report: every claim is cited, each citation carries the exact source passage, and the full execution log shows every step the agent took.
+
+**81.0% fully correct on DeepSearchQA** (729/900, graded with OpenRouter's DeepSearchQA rubric) at 2.6¢ per question in evaluation cost, about 1/126 the cost of Claude Opus 5 with Parallel search on OpenRouter. [See the benchmark →](https://harnyx.ai/benchmarks)
+
+Completed tasks cost $0.10. Failed tasks are not charged. New accounts get up to $15 in starter credits.
+
+### Connect over MCP (recommended for agents)
+
+Remote server: `https://api.harnyx.ai/mcp/research` (Streamable HTTP, OAuth sign-in)
+
+```sh
+# Claude Code
+claude mcp add --transport http harnyx https://api.harnyx.ai/mcp/research
+
+# Codex
+codex mcp add harnyx --url https://api.harnyx.ai/mcp/research
+codex mcp login harnyx
+```
+
+One-click install: [Cursor](https://cursor.com/install-mcp?name=harnyx&config=eyJ1cmwiOiJodHRwczovL2FwaS5oYXJueXguYWkvbWNwL3Jlc2VhcmNoIn0%3D) · [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=harnyx&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A//api.harnyx.ai/mcp/research%22%7D)
+
+Sign in with Google or GitHub and complete the quick questionnaire when your client opens the browser. Signup adds $4 of credit and connecting over MCP adds $5, so $9 to start. Starring this repo, joining Discord and following [@harnyx_ai](https://x.com/harnyx_ai) add $2 each, for up to $15 in total (starter and MCP credits are subject to eligibility and daily budget, and expire after 30 days).
+
+### Let your agent sign itself up
+
+An agent can get an API key and $1 of credit in one call, with no browser:
+
+```sh
+curl -s -X POST https://api.harnyx.ai/v1/agents/signup \
+  -H "Content-Type: application/json" -d '{}'
+```
+
+Save the returned `api_key` as `HARNYX_API_KEY`. Pass the one-time `claim_url` to the person who owns the agent. When they confirm with Google or GitHub, the account gets another $3 (subject to eligibility and daily starter budget).
+
+Or give your coding agent one line:
+
+> Read https://harnyx.ai/skill.md and help me connect Harnyx.
+
+### Run a research task
+
+```sh
+HARNYX_IDEMPOTENCY_KEY="$(uuidgen)"
+
+curl -s https://api.harnyx.ai/v1/research/tasks \
+  -H "Authorization: Bearer $HARNYX_API_KEY" \
+  -H "Idempotency-Key: $HARNYX_IDEMPOTENCY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Compare the data-retention policies of Pinecone and Weaviate Cloud. Cite primary sources."}'
+```
+
+Reuse that same `HARNYX_IDEMPOTENCY_KEY` and request body if you retry after a timeout or lost response so you do not create a duplicate billable task. The response returns a task `id`. Poll `GET https://api.harnyx.ai/v1/research/tasks/{id}` until `status` is `completed` or `failed`. On `completed`, read the report in `output` and its sources in `citations`; stop polling on `failed` and inspect `error`.
+
+Leave `output_schema` unset. Agents and people read the cited Markdown report directly. Add a JSON Schema only when downstream code needs a fixed shape.
+
+[Quickstart](https://harnyx.ai/docs) · [Integration guide](https://harnyx.ai/docs/integrations) · [API reference](https://harnyx.ai/docs/api) · [OpenAPI](https://harnyx.ai/api/research.openapi.json) · [llms.txt](https://harnyx.ai/llms.txt) · [llms-full.txt](https://harnyx.ai/llms-full.txt)
+
 ## Start here
 
 - **Validator operators**: see [`validator/README.md`](validator/README.md)
 - **Miner developers**: see [`miner/README.md`](miner/README.md)
 - **Miner AutoResearch**: see [`miner/AUTO-RESEARCH.md`](miner/AUTO-RESEARCH.md)
 - **Miner SDK reference**: see [`packages/miner-sdk/README.md`](packages/miner-sdk/README.md)
-- **Live benchmark**: see [`dashboard.harnyx.ai/benchmark`](https://dashboard.harnyx.ai/benchmark)
+- **Live benchmark**: see [`harnyx.ai/benchmarks`](https://harnyx.ai/benchmarks)
 
 ## Install dependencies (local dev)
 
