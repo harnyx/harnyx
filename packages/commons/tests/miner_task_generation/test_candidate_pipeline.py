@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 from public.packages.commons.tests.miner_task_generation.candidate_fixtures import (
@@ -300,3 +301,38 @@ async def test_oversize_non_ascii_draft_header_rejected_before_any_solver_call()
     result = await run(MutatingAuthor(), runner)
     assert result.finalized is None and result.error_type == "ValidationError"
     assert runner.calls == [] and result.cycles == []
+
+
+async def test_candidate_pipeline_failure_logs_safe_rpc_fields_without_raw_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from harnyx_commons.observability.error_fields import classify_rpc_error_diagnostic, validate_rpc_method
+
+    class _FakeRpcError(RuntimeError):
+        def safe_log_fields(self) -> dict[str, object]:
+            method = validate_rpc_method("fs/createDirectory")
+            return {
+                "rpc_code": -32603,
+                "rpc_method": method,
+                "rpc_diagnostic": classify_rpc_error_diagnostic(
+                    -32603,
+                    "No space left on device (os error 28); secret=private-draft-answer",
+                ),
+            }
+
+    caplog.set_level(logging.DEBUG, logger="harnyx_commons.miner_task_generation")
+    result = await run(runner=FakeRunner(failure=_FakeRpcError("secret=private-draft-answer")))
+
+    assert result.status == "operational_failure"
+    records = [record for record in caplog.records if record.message == "task_generation.failed"]
+    assert len(records) == 1
+    assert records[0].__dict__["data"] == {
+        "task_id": "candidate",
+        "exception_type": "_FakeRpcError",
+        "rpc_code": -32603,
+        "rpc_method": "fs/createDirectory",
+        "rpc_diagnostic": "disk_full_enospc",
+    }
+    assert all(record.message != "task_generation.failure.details" for record in caplog.records)
+    assert "private-draft-answer" not in caplog.text
+    assert "private-draft-answer" not in repr([record.__dict__.get("data") for record in caplog.records])

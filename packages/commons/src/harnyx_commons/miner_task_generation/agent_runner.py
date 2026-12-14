@@ -53,6 +53,7 @@ from harnyx_commons.miner_task_fast_scoring import (
     build_fast_judge_messages,
     validate_fast_judge_assessment,
 )
+from harnyx_commons.observability.error_fields import extract_safe_error_log_fields
 from harnyx_commons.provider_evidence import ProviderEvidence
 
 from .contracts import (
@@ -360,7 +361,8 @@ async def retry_request(
                     extra={
                         "data": capture.identity()
                         | {
-                            "error": str(exc.error),
+                            **extract_safe_error_log_fields(exc.error, include_validation_summary=True),
+                            "error_type": type(exc.error).__name__,
                             "retry": corrections,
                             "max_retries": MAX_OUTPUT_CORRECTION_RETRIES,
                             "exhausted": exhausted,

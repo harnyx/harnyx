@@ -17,6 +17,7 @@ from harnyx_commons.miner_task_fast_scoring import (
     FastJudgeAssessment,
     calculate_fast_f1,
 )
+from harnyx_commons.observability.error_fields import extract_safe_error_log_fields
 from harnyx_commons.task_ownership import wait_for_owned_task
 
 from .contracts import (
@@ -320,9 +321,14 @@ class CandidatePipeline:
             result.status, result.error_type = "operational_failure", type(exc).__name__
             logger.error(
                 "task_generation.failed",
-                extra={"data": {"task_id": session.task_id, "exception_type": type(exc).__name__}},
+                extra={
+                    "data": {
+                        **extract_safe_error_log_fields(exc),
+                        "task_id": session.task_id,
+                        "exception_type": type(exc).__name__,
+                    }
+                },
             )
-            logger.debug("task_generation.failure.details", exc_info=True)
         finally:
             for _, task in rounds.values():
                 if not task.done():

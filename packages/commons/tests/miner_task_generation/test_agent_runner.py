@@ -512,3 +512,28 @@ def test_generation_capture_uses_complete_openrouter_receipt_without_static_pric
     observed.finish()
     assert observed.session.tool_usage.actual_total_cost_usd == pytest.approx(0.0123)
     assert observed.session.stage_summaries[0].available_cost_usd == pytest.approx(0.0123)
+
+
+async def test_output_model_feedback_warning_omits_private_answer_while_retry_keeps_full_feedback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    private_answer = "PRIVATE_REFERENCE_ANSWER_LEAK_CANARY_42"
+    malformed = json.dumps({"expected_components": private_answer, "excessive_components": []})
+    judge = AssessmentSequence([malformed, VALID_ASSESSMENT])
+    session = capture().session
+    caplog.set_level(logging.WARNING, logger="harnyx_commons.llm.calls")
+
+    grade = await assess_sequence(judge, session)
+
+    assert grade.expected_components[0].is_correct
+    feedback = [record.data for record in caplog.records if record.msg == "task_generation.output_model_feedback"]
+    assert len(feedback) == 1
+    assert "error" not in feedback[0]
+    assert feedback[0]["error_type"] == "ValidationError"
+    assert feedback[0]["validation_error_count"] == 1
+    assert feedback[0]["validation_error_types"] == ["tuple_type"]
+    assert private_answer not in repr(feedback[0])
+    assert private_answer not in caplog.text
+    assert len(judge.requests) == 2
+    assert "Validation/parsing error:" in judge.requests[1].messages[-1].content[0].text
+    assert private_answer in judge.requests[1].messages[-1].content[0].text
