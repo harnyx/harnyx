@@ -40,7 +40,9 @@ curl -s -X POST https://api.harnyx.ai/v1/agents/signup \
   -H "Content-Type: application/json" -d '{}'
 ```
 
-Save the returned `api_key` as `HARNYX_API_KEY`. Pass the one-time `claim_url` to the person who owns the agent. When they confirm with Google or GitHub, the account gets another $3 (subject to eligibility and daily starter budget).
+Immediately save both the `api_key` and the single-use `claim_url` in your secret manager. Harnyx stores only a hash of the claim token and cannot reissue the link. Share it privately with the intended owner. Use the key as `HARNYX_API_KEY`.
+
+When credits run low or a task fails with `insufficient_credits`, ask the owner to open the saved `claim_url` to claim the account and add funds. If already claimed, direct them to [the Developer Console](https://console.harnyx.ai). A qualifying Google or GitHub claim adds $3. Including the $1 trial and the MCP and community bonuses above, the account can receive up to $15 total. The agent can also buy credits with its API key via `POST /v1/credit-purchases` using x402.
 
 Or give your coding agent one line:
 
