@@ -39,7 +39,7 @@ from harnyx_commons.llm.schema import (
 
 pytestmark = pytest.mark.anyio("asyncio")
 
-_EXPECTED_DEFAULT_IGNORE = ["KT", "Crusoe", "Friendli", "Makora"]
+_EXPECTED_DEFAULT_IGNORE = ["KT", "Crusoe", "Friendli", "Makora", "inferact-vllm"]
 
 
 class _StructuredPreference(BaseModel):
@@ -248,9 +248,47 @@ async def test_gemma4_blacklist_matches_native_alias_case_and_route_suffixes(
     assert len(bodies) == 1
     assert bodies[0]["model"] == expected_wire_model
     assert bodies[0]["provider"] == {"ignore": _EXPECTED_DEFAULT_IGNORE}
-    # OpenRouter default load balancing must remain untouched.
+    # ModelRun and NextBit remain allowed; OpenRouter default load balancing must remain untouched.
+    ignored_lower = {entry.lower() for entry in bodies[0]["provider"]["ignore"]}
+    assert "modelrun" not in ignored_lower
+    assert "nextbit" not in ignored_lower
     for forbidden_key in ("order", "only", "sort", "allow_fallbacks"):
         assert forbidden_key not in bodies[0]["provider"]
+
+
+@pytest.mark.parametrize(
+    ("use_case", "model"),
+    [
+        ("miner_task_fast_correctness_judge", "google/gemma-4-31B-turbo-TEE"),
+        ("miner_task_pairwise_judge", "google/gemma-4-31B-turbo-TEE"),
+        ("miner_task_similarity_judge", "google/gemma-4-31B-turbo-TEE"),
+        ("competitor_comparison_fast_f1", "google/gemma-4-31B-turbo-TEE"),
+        ("competitor_comparison_neutral_preference", "google/gemma-4-31b-it"),
+    ],
+)
+async def test_gemma4_blacklist_applies_across_non_miner_scoring_and_similarity_use_cases(
+    use_case: str,
+    model: str,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _sse_response(request)
+
+    provider = _build_provider(handler)
+    try:
+        await provider.invoke(_request(model=model, use_case=use_case))
+    finally:
+        await provider.aclose()
+
+    assert len(bodies) == 1
+    assert bodies[0]["model"] == "google/gemma-4-31b-it"
+    assert bodies[0]["provider"] == {"ignore": _EXPECTED_DEFAULT_IGNORE}
+    ignored_lower = {entry.lower() for entry in bodies[0]["provider"]["ignore"]}
+    assert "inferact-vllm" in ignored_lower
+    assert "modelrun" not in ignored_lower
+    assert "nextbit" not in ignored_lower
 
 
 @pytest.mark.parametrize(
@@ -712,7 +750,7 @@ async def test_gemma4_blacklist_merges_caller_ignore_exact_base_slugs_without_mu
     assert caller_extra == snapshot
     assert bodies[0]["custom_flag"] is True
     assert bodies[0]["provider"] == {
-        "ignore": ["kt", "FRIENDLI", "Crusoe", "Makora"],
+        "ignore": ["kt", "FRIENDLI", "Crusoe", "Makora", "inferact-vllm"],
         "sort": "price",
     }
 
@@ -739,8 +777,63 @@ async def test_gemma4_blacklist_retains_variant_slug_and_still_appends_base_frie
 
     assert caller_extra == snapshot
     assert bodies[0]["provider"] == {
-        "ignore": ["friendli/zdr", "KT", "Crusoe", "Friendli", "Makora"],
+        "ignore": ["friendli/zdr", "KT", "Crusoe", "Friendli", "Makora", "inferact-vllm"],
     }
+
+
+@pytest.mark.parametrize(
+    ("caller_ignore", "expected_ignore"),
+    [
+        (["inferact-vllm"], ["inferact-vllm", "KT", "Crusoe", "Friendli", "Makora"]),
+        (["INFERACT-VLLM"], ["INFERACT-VLLM", "KT", "Crusoe", "Friendli", "Makora"]),
+        (
+            ["inferact-vllm/nvfp4"],
+            ["inferact-vllm/nvfp4", "KT", "Crusoe", "Friendli", "Makora", "inferact-vllm"],
+        ),
+        (
+            ["inferact-vllm/openrouter"],
+            ["inferact-vllm/openrouter", "KT", "Crusoe", "Friendli", "Makora", "inferact-vllm"],
+        ),
+        (
+            ["inferact-vllm/nvfp4", "inferact-vllm/openrouter"],
+            [
+                "inferact-vllm/nvfp4",
+                "inferact-vllm/openrouter",
+                "KT",
+                "Crusoe",
+                "Friendli",
+                "Makora",
+                "inferact-vllm",
+            ],
+        ),
+        (
+            ["Inferact vLLM"],
+            ["Inferact vLLM", "KT", "Crusoe", "Friendli", "Makora", "inferact-vllm"],
+        ),
+    ],
+)
+async def test_gemma4_blacklist_inferact_vllm_dedup_variant_retention_and_display_name(
+    caller_ignore: list[str],
+    expected_ignore: list[str],
+) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _sse_response(request)
+
+    caller_extra: dict[str, Any] = {"provider": {"ignore": list(caller_ignore)}}
+    snapshot = copy.deepcopy(caller_extra)
+
+    provider = _build_provider(handler)
+    try:
+        await provider.invoke(_request(extra=caller_extra))
+    finally:
+        await provider.aclose()
+
+    assert caller_extra == snapshot
+    assert len(bodies) == 1
+    assert bodies[0]["provider"] == {"ignore": expected_ignore}
 
 
 async def test_gemma4_blacklist_respects_caller_provider_only_allowlist() -> None:
@@ -1121,10 +1214,12 @@ async def test_responses_api_luna_never_emits_chat_reasoning_zero_warning(
 ) -> None:
     del label
     calls = 0
+    bodies: list[dict[str, Any]] = []
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
+        bodies.append(json.loads(request.content))
         usage: dict[str, Any] = {
             "input_tokens": 25,
             "output_tokens": 5,
@@ -1173,5 +1268,66 @@ async def test_responses_api_luna_never_emits_chat_reasoning_zero_warning(
         await provider.aclose()
 
     assert calls == 1
+    assert "provider" not in bodies[0]
     assert response.raw_text == "ok"
     assert not any(rec.getMessage() == "openrouter.reasoning_zero_observed" for rec in caplog.records)
+
+
+async def test_openrouter_responses_provider_never_injects_gemma4_provider_ignore() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp-gemma4-1",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg-1",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": '{"preferred_position":"first"}',
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 25,
+                    "output_tokens": 8,
+                    "total_tokens": 33,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "cost": 0.0001,
+                },
+            },
+        )
+
+    client = AsyncOpenAI(
+        api_key="router-key",
+        base_url=OPENROUTER_BASE_URL,
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    provider = openrouter_responses.OpenRouterResponsesLlmProvider(client=client)
+    try:
+        response = await provider.invoke(
+            _request(
+                model="google/gemma-4-31b-it",
+                output_mode="structured",
+                output_schema=_StructuredPreference,
+                reasoning_effort="high",
+            )
+        )
+    finally:
+        await provider.aclose()
+
+    assert len(bodies) == 1
+    assert bodies[0]["model"] == "google/gemma-4-31b-it"
+    assert "provider" not in bodies[0]
+    assert response.raw_text == '{"preferred_position":"first"}'

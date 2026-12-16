@@ -62,7 +62,15 @@ _GEMMA4_OPENROUTER_MODEL = "google/gemma-4-31b-it"
 # - Makora: ~18.9% fast rtok=0 reasoning dropout
 # - Crusoe: 20-42% fast rtok=0 dropout and finish=length whitespace stalls
 # - Friendli: finish=length whitespace stalls on json_schema
-_GEMMA4_STRUCTURED_REASONING_IGNORED_PROVIDERS: tuple[str, ...] = ("KT", "Crusoe", "Friendli", "Makora")
+# - inferact-vllm (Inferact vLLM): 100% rtok=0 on 526/526 prod calls; base slug covers both
+#   inferact-vllm/openrouter and inferact-vllm/nvfp4
+_GEMMA4_STRUCTURED_REASONING_IGNORED_PROVIDERS: tuple[str, ...] = (
+    "KT",
+    "Crusoe",
+    "Friendli",
+    "Makora",
+    "inferact-vllm",
+)
 
 
 OpenRouterChatProviderFactory = Callable[[str], tuple[OpenAiCompatibleLlmProvider, httpx.AsyncClient]]
