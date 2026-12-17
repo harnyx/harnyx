@@ -134,14 +134,22 @@ _PAIRWISE_USER_PROMPT_PREFIX = (
     "and required coverage come first; an incorrect central result or missing required item outweighs "
     "optional explanation. Distinguish results that must be returned from research needed to find them. "
     "Require proof or a research narrative only when requested; its absence does not prove the work was "
-    "not done.\n"
+    "not done. Conversely, do not penalize an answer for providing an unrequested research narrative, "
+    "verification breakdown, or longer explanation; when valid, extra verified detail is never a defect "
+    "unless the query explicitly forbids it, though it never excuses or offsets a confirmed citation, "
+    "evidence-support, or factual defect.\n"
     "2. Verify decisive claims against the supplied evidence: entities, quantities, units, dates, "
     "headings, scope, assumptions, and calculations. Matching source wording does not cure a contradiction "
     "or invalid inference within that source. When combining sources, check whether their entities, "
     "periods, and measurement bases support the claimed corroboration; preserve relevant differences or "
     "uncertainty. Distinguish supported, contradicted, and not established. Absence from a partial excerpt "
     "does not establish falsity. A URL, filename, or absent image does not supply unseen contents or "
-    "visual grounding. Apply the system's exact positional citation rules; citation validity and factual "
+    "visual grounding. When a resolved citation points to a bulk dataset, CSV/XLSX/archive, or paginated "
+    "database whose excerpt shows headers, schema, or metadata rather than raw rows, missing rows in the "
+    "short excerpt establish neither fabrication nor affirmative citation support for a specific numeric "
+    "claim or ranking. Never prefer an abstention or refusal over an answer that supplies the requested "
+    "results solely because short citation excerpts omit raw table rows. Apply the system's exact "
+    "positional citation rules; citation validity and factual "
     "correctness remain separate. In prose, require a valid `[[n]]` pointer for every material researched "
     "claim unless the query explicitly rejects citations. Ordinary connective reasoning and trivial common "
     "knowledge need no pointer. All excerpts in one resolved citation object share its citation number; a "
@@ -215,6 +223,18 @@ _PAIRWISE_USER_PROMPT_PREFIX = (
     'OUTPUT {"preferred_position":"second"}\n'
     "Only the second gives both required results. Supported optional staging advice does not compensate "
     "for the missing command.\n"
+    'INPUT {"query":"From the annual Norset freight CSV archive, name the top port by 2030 '
+    'tonnage.","answers":[{"position":"first","answer_text":"The top port cannot be determined because '
+    "the cited CSV excerpt lists only column headers and not the port rows "
+    '[[1]].","note":null,"validated_citations":[{"url":"https://norset.invalid/freight-2030.csv",'
+    '"excerpts":["Columns: port_name, year, metric_tons."]}]},{"position":"second","answer_text":"Port '
+    "Halden ranked first at 4.82 million metric tons "
+    '[[1]].","note":null,"validated_citations":[{"url":"https://norset.invalid/freight-2030.csv",'
+    '"excerpts":["Columns: port_name, year, metric_tons."]}]}]}\n'
+    'OUTPUT {"preferred_position":"second"}\n'
+    "The second supplies the requested result from the resolved bulk CSV archive. Missing raw rows in a "
+    "short header excerpt establish neither fabrication nor affirmative citation support for a specific "
+    "number or ranking, and do not justify preferring a refusal.\n"
     "\n"
     "Payload:\n"
 )

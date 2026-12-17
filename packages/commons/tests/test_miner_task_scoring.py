@@ -1922,3 +1922,204 @@ async def test_deep_f1_failure_preserves_completed_pair_usage_and_cancels_remain
     assert cancelled_pair.is_set()
     assert caught.value.judge_usage.call_count == 1
     assert caught.value.judge_usage.total_tokens == 12
+
+
+async def test_pairwise_prompt_includes_v2_1_rules_and_preserves_v2_and_structured_contracts() -> None:
+    """Pairwise prompt must carry the v2.1 rules and Norset example while preserving v2 and structured invariants."""
+    rule1_anchor = (
+        "Require proof or a research narrative only when requested; its absence does not prove the work was not done."
+    )
+    rule1_addition = (
+        "Conversely, do not penalize an answer for providing an unrequested research narrative, "
+        "verification breakdown, or longer explanation; when valid, extra verified detail is never a defect "
+        "unless the query explicitly forbids it, though it never excuses or offsets a confirmed citation, "
+        "evidence-support, or factual defect."
+    )
+    rule2_anchor = "A URL, filename, or absent image does not supply unseen contents or visual grounding."
+    rule2_addition = (
+        "When a resolved citation points to a bulk dataset, CSV/XLSX/archive, or paginated database whose "
+        "excerpt shows headers, schema, or metadata rather than raw rows, missing rows in the short excerpt "
+        "establish neither fabrication nor affirmative citation support for a specific numeric claim or "
+        "ranking. Never prefer an abstention or refusal over an answer that supplies the requested results "
+        "solely because short citation excerpts omit raw table rows."
+    )
+    norset_rationale = (
+        "The second supplies the requested result from the resolved bulk CSV archive. Missing raw rows in a "
+        "short header excerpt establish neither fabrication nor affirmative citation support for a specific "
+        "number or ranking, and do not justify preferring a refusal."
+    )
+
+    plain_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="What is the top port?"),
+        reference_answer=ReferenceAnswer(text="Port Halden [[1]]."),
+    )
+    plain_llm = StubLlmProvider([("first", None, None), ("second", None, None)])
+    plain_service = EvaluationScoringService(
+        llm_provider=plain_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    await plain_service.score(task=plain_task, response=Response(text="Port Halden [[1]]."))
+
+    system_prompt = plain_llm.requests[0].messages[0].content[0].text
+    user_prompt = plain_llm.requests[0].messages[1].content[0].text
+    assert user_prompt.count("Payload:\n") == 1
+    prefix, _ = user_prompt.split("Payload:\n", 1)
+
+    assert f"{rule1_anchor} {rule1_addition}\n" in prefix
+    assert f"{rule2_anchor} {rule2_addition} Apply the system's exact positional citation rules;" in prefix
+    assert "Do not invent a brevity requirement." in prefix
+    assert "validated_citations[n-1]" in system_prompt
+    assert "`[n]` is ordinary answer content, not a citation pointer." in system_prompt
+    assert "Absence is neutral. Do not penalize an answer merely because `note` is null." in system_prompt
+    assert (
+        "It cannot replace, repair, or excuse a missing, invalid, factually wrong, or incomplete `answer_text`."
+        in system_prompt
+    )
+    assert "Return JSON only with exactly one key: `preferred_position`." in system_prompt
+
+    norset_marker = 'INPUT {"query":"From the annual Norset freight CSV archive,'
+    pelunet_marker = "Supported optional staging advice does not compensate for the missing command.\n"
+    assert prefix.index(pelunet_marker) < prefix.index(norset_marker)
+    norset_lines = prefix[prefix.index(norset_marker) :].strip().splitlines()
+    assert len(norset_lines) == 3
+    norset_input = json.loads(norset_lines[0].removeprefix("INPUT "))
+    norset_output = json.loads(norset_lines[1].removeprefix("OUTPUT "))
+    assert norset_output == {"preferred_position": "second"}
+    assert [a["validated_citations"][0]["url"] for a in norset_input["answers"]] == [
+        "https://norset.invalid/freight-2030.csv",
+        "https://norset.invalid/freight-2030.csv",
+    ]
+    assert norset_lines[2] == norset_rationale
+
+    schema = {
+        "type": "object",
+        "properties": {"port": {"type": "string"}},
+        "required": ["port"],
+        "additionalProperties": False,
+    }
+    structured_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Return the top port.", output_schema=schema),
+        reference_answer=ReferenceAnswer(text='{"port":"Port Halden"}'),
+    )
+    structured_llm = StubLlmProvider([("first", None, None), ("second", None, None)])
+    structured_service = EvaluationScoringService(
+        llm_provider=structured_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    await structured_service.score(task=structured_task, response=Response(output={"port": "Port Halden"}))
+
+    structured_user = structured_llm.requests[0].messages[1].content[0].text
+    assert structured_user.count("Payload:\n") == 1
+    assert structured_user.index(norset_rationale) < structured_user.index("11. Require every field")
+    assert structured_user.index("12. Structured output does not require") < structured_user.index("Payload:\n")
+    assert _pairwise_payload(structured_llm.requests[0])["output_contract"] == schema
+
+
+async def test_shared_pairwise_callers_apply_v2_1_prompt_with_swapped_orders_and_tie_symmetry() -> None:
+    """Deep score, score_reference, and compare_quality share v2.1 prompt, swapped orders, and tie symmetry."""
+    v2_1_markers = (
+        "extra verified detail is never a defect unless the query explicitly forbids it",
+        "Never prefer an abstention or refusal over an answer that supplies the requested results",
+        "https://norset.invalid/freight-2030.csv",
+    )
+
+    def _assert_swapped_v2_1_requests(requests: list[object], first_text: str, second_text: str) -> None:
+        assert len(requests) == 2
+        for req in requests:
+            user_prompt = req.messages[1].content[0].text
+            for marker in v2_1_markers:
+                assert marker in user_prompt
+        forward = _pairwise_payload(requests[0])
+        reverse = _pairwise_payload(requests[1])
+        assert [a["answer_text"] for a in forward["answers"]] == [first_text, second_text]
+        assert [a["answer_text"] for a in reverse["answers"]] == [second_text, first_text]
+
+    # 1. Deep pairwise scoring (identical-position tie -> 0.5)
+    score_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
+    score_service = EvaluationScoringService(
+        llm_provider=score_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    score_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Compare ports."),
+        reference_answer=ReferenceAnswer(text="Same answer."),
+    )
+    score_result = await score_service.score(task=score_task, response=Response(text="Same answer."))
+    assert score_result.comparison_score == pytest.approx(0.5)
+    assert score_result.total_score == pytest.approx(0.5)
+    _assert_swapped_v2_1_requests(score_llm.requests, "Same answer.", "Same answer.")
+
+    # 2. Reference selection (fast=True still uses both pairwise orders; tie -> 0.5)
+    ref_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
+    ref_service = EvaluationScoringService(
+        llm_provider=ref_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    ref_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Top port?", fast=True),
+        reference_answer=ReferenceAnswer(text="Reference port."),
+    )
+    ref_result = await ref_service.score_reference(task=ref_task, response=Response(text="Candidate port."))
+    assert ref_result.comparison_score == pytest.approx(0.5)
+    assert ref_result.total_score == pytest.approx(0.5)
+    _assert_swapped_v2_1_requests(ref_llm.requests, "Candidate port.", "Reference port.")
+
+    # 3. Rating quality comparison (fast=True still uses both pairwise orders; tie -> quality_result == 0)
+    rating_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
+    rating_service = EvaluationScoringService(
+        llm_provider=rating_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    rating_result = await rating_service.compare_quality(
+        query=Query(text="Top port?", fast=True),
+        first=Response(text="First port."),
+        second=Response(text="Second port."),
+    )
+    assert rating_result.quality_result == 0
+    assert rating_result.first_order_preference == "first"
+    assert rating_result.second_order_preference == "first"
+    _assert_swapped_v2_1_requests(rating_llm.requests, "First port.", "Second port.")
+
+
+async def test_deep_f1_zero_recall_does_not_gate_pairwise_score() -> None:
+    """Negative control: F1 recall == 0.0 must not hard-gate or zero out deep pairwise scoring."""
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Analyze the open-ended freight trend.", fast=False),
+        reference_answer=ReferenceAnswer(text="Reference framing."),
+    )
+    provider = FastSequenceLlmProvider(
+        [
+            _fast_response(
+                expected_components=[
+                    {"component_id": "item_a", "status": "omitted"},
+                    {"component_id": "item_b", "status": "omitted"},
+                ],
+                excessive_components=[{"component_id": "alt_framing"}],
+            ),
+            _pairwise_response(preferred_position="first", reasoning_text=None, reasoning_tokens=None),
+            _pairwise_response(preferred_position="second", reasoning_text=None, reasoning_tokens=None),
+        ]
+    )
+    service = EvaluationScoringService(
+        llm_provider=provider,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    result = await service.score(
+        task=task,
+        response=Response(text="Persuasive alternative framing [[1]]."),
+        scoring_contract="f1-deep-v1",
+    )
+
+    assert len(provider.requests) == 3
+    assert result.score_breakdown.f1_score == 0.0
+    assert result.comparison_score == pytest.approx(1.0)
+    assert result.total_score == pytest.approx(1.0)
+    assert result.scoring_version == "f1-deep-v1"
+    for pairwise_request in provider.requests[1:]:
+        assert "https://norset.invalid/freight-2030.csv" in pairwise_request.messages[1].content[0].text
