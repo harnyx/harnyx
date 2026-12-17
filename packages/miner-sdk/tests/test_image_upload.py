@@ -49,7 +49,11 @@ async def test_upload_sends_exact_bytes_and_reuses_explicit_identity():
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("data", [b"", bytearray(b"abc"), b"x" * (20 * 1024 * 1024 + 1)])
+@pytest.mark.parametrize(
+    "data",
+    [b"", bytearray(b"abc"), b"x" * (20 * 1024 * 1024 + 1)],
+    ids=["empty", "bytearray", "oversized"],
+)
 async def test_invalid_bytes_rejected_before_host_call(data):
     with pytest.raises((ValueError, TypeError)):
         await image_upload(data)
