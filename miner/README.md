@@ -52,7 +52,7 @@ batch monitoring, and score diagnosis, start with the
 
 ## Black-box endpoint registration
 
-Black-box endpoint registration, continuous pairwise rating, and performance-earned black-box emission are live. Eligible black-box miners share 100% of the performance-earned black-box pool determined by daily reference-selection qualification and win rate against the white-box champion (when no eligible black-box miners exist, any earned black-box pool burns to owner UID 0); check the [Black-box evaluations dashboard](https://dashboard.harnyx.ai/evaluations) for current ratings, activity, and projected emission.
+Black-box endpoint registration, continuous pairwise rating, and performance-earned black-box emission are live. Total black-box pool size (`black_pool`) is determined by daily reference-selection qualification and win rate against the white-box champion, and eligible black-box miners split 100% of that pool by their continuous rating (if no eligible black-box miners exist, any earned `black_pool` burns to owner UID 0); see [How black-box emission works](../README.md#how-black-box-emission-works) for the exact pool-split, rating, eligibility, and burn formulas, and check the [Black-box evaluations dashboard](https://dashboard.harnyx.ai/evaluations) for current ratings, activity, and projected emission.
 
 Register your hotkey on the subnet, then expose an HTTPS base URL with a valid certificate. Implement `POST <base-url>/verify` before calling Platform's `POST /v1/miners/register`. The URL may include a path or port, but must not include credentials, a query, or a fragment. Platform uses its standard HTTP client DNS, TCP, and TLS behavior and does not follow redirects or use proxies. DNS, connection, TLS, or proof failure rejects registration.
 

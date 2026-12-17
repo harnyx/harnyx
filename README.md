@@ -82,7 +82,7 @@ uv sync --all-packages --dev
 
 ## How the subnet works today
 
-Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating; eligible black-box miners share 100% of the performance-earned black-box pool determined by daily reference-selection qualification and win rate against the white-box champion, and when no eligible black-box miners exist any earned black-box pool burns to owner UID 0 (see [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration) and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)). The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
+Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating: total black-box pool size (`black_pool`) is earned from daily reference-selection qualification and win rate against the white-box champion, and eligible black-box miners split 100% of that pool by their continuous rating (if no eligible black-box miners exist, any earned `black_pool` burns to owner UID 0; see [How black-box emission works](#how-black-box-emission-works), [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration), and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)). The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
 
 A **task** is one research-style query plus one stronger reference answer.
 
@@ -207,7 +207,7 @@ Because of that:
 
 ### How participant miner emission works
 
-`GET /v1/weights` serves the latest recorded allocation from a terminal source batch with finalized tasks and artifacts. The rules below apply from source data version 12. Fractions refer to the subnet's miner emission pool, and all scores range from 0 to 1.
+`GET /v1/weights` combines the latest recorded white-box allocation (from a terminal source batch with finalized tasks and artifacts) with the active black-box allocation. The rules in this section define the saved white-box allocation from source data version 12, where fractions are stated before black-box pool scaling and all scores range from 0 to 1. At weight-read time, every saved white-box allocation—champion, participant, and white-box burn remainder—scales by `1 − black_pool` (see [How black-box emission works](#how-black-box-emission-works)).
 
 **Champion allocations**
 
@@ -246,7 +246,7 @@ Both entering incumbent artifacts are excluded from successful participant emiss
 
 **Failed batches, registration, and history**
 
-A failed terminal batch divides the entire pool equally among distinct participant hotkeys, including participating champions, with no separate champion allocations. Each hotkey receives one share even if it owns multiple artifacts. Novelty and score tiers do not affect failed-batch shares.
+A failed terminal white-box batch divides the white-box pool (`1 − black_pool`) equally among distinct participant hotkeys, including participating champions, with no separate champion allocations. Each hotkey receives one share even if it owns multiple artifacts. Novelty and score tiers do not affect failed-batch shares. Failed white-box batches do not change `black_pool`, which comes independently from the latest published complete reference-evaluation summary (ordered by batch creation time and batch ID).
 
 Recorded allocations remain active across deployment and configuration changes; new rules apply when a later terminal batch records its allocation. Registered hotkeys project to current metagraph UIDs; unregistered shares burn through owner `uid=0`, and are not redistributed to registered miners.
 
@@ -254,7 +254,60 @@ Historical data versions 1 through 8 retain their up-to-20% single-champion maxi
 
 Public emission monitoring groups totals by participant hotkey and nests one entry per source-batch artifact. Artifact entries expose nullable stage and novelty multipliers, nullable distribution weight, and the participant reward fraction. Pre-change and failed-batch rows use null multipliers while preserving their correct share. During failed equal sharing, champion allocations are zero and participating champions' shares appear in their hotkey groups. Assigned-weight history shows the last recorded terminal value; deployment alone does not add a history entry.
 
-Failed terminal batches with finalized tasks and artifacts count for participant emission. Initializing/running batches and terminal batches without finalized tasks or without artifacts do not update the emitted participant source. If no terminal source batch with finalized tasks and artifacts exists, the full allocation burns through owner `uid=0`: `champion_uid=null`, `weights={0: 1.0}`.
+Failed terminal batches with finalized tasks and artifacts count for participant emission. Initializing/running batches and terminal batches without finalized tasks or without artifacts do not update the emitted participant source. If no terminal source batch with finalized tasks and artifacts exists, the white-box share (`1 − black_pool`) burns through owner `uid=0` and `champion_uid` is `null`; if no active black-box allocation exists either, the full allocation burns (`champion_uid=null`, `weights={0: 1.0}`).
+
+### How black-box emission works
+
+Black-box miners earn a performance-scaled share (`black_pool`) of total miner emission, while all saved white-box allocations scale by `1 − black_pool`.
+
+**How `black_pool` is earned**
+
+At weight-read time, the platform reads the latest published complete reference-evaluation summary (from completed, non-failed white-box source batches, ordered by batch creation time descending and then batch ID descending; failed batches do not overwrite it):
+
+- For each task in that batch, up to `3` eligible black-box endpoints (ranked by `effective_score` descending, with random tie-breaking) produce candidate answers, which are judged in rank order against the generated reference answer. The first candidate that beats or ties it in a two-order pairwise judgment (`comparison_score >= 0.5`) qualifies and becomes that task's reference answer.
+- **`qualification_rate`** is the fraction of tasks in the batch that qualified (`qualified_tasks / total_tasks`, in `[0, 1]`).
+- **`win_rate`** is `1 − mean(Overall champion's per-task validator medians on qualified tasks)` (in `[0, 1]`), measuring the score margin that the white-box Overall champion gives up on qualified tasks against the black-box references.
+- When no completed reference summary exists, or `qualification_rate = 0`, `black_pool = 0`. Otherwise:
+
+```text
+curve(win_rate) = 0.5 × win_rate          if win_rate <= 0.5
+                = 1.5 × win_rate − 0.5    if win_rate > 0.5
+
+black_pool = qualification_rate × curve(win_rate)
+```
+
+This piecewise curve sets `black_pool` to `0` at `win_rate = 0`, `0.25 × qualification_rate` at `win_rate = 0.5`, and `qualification_rate` at `win_rate = 1.0`. Every saved white-box allocation (champion, participant, and white-box remainder) scales by `1 − black_pool`.
+
+**Continuous pairwise rating and `effective_score`**
+
+- Each new on-chain registration starts at `rating = 1500`, `rating_deviation = 350` (maximum `350`), `volatility = 0.06`, and `smoothed_failure_rate = 0`. Updating an endpoint URL preserves its rating; re-registering on-chain at a new registration block resets rating state.
+- Whenever at least 2 eligible endpoints exist, the platform forms cohorts of up to 10 endpoints (all endpoints when 10 or fewer; otherwise the top 10 ranked by `Normal(rating, rating_deviation) − 200 × smoothed_failure_rate`) and pairs them in a randomized ring (`weight = 1.0` for 2 endpoints; `weight = 0.5` per ring edge for 3–10 endpoints).
+- Pairwise match outcomes follow this order: when both endpoints succeed, validators run a two-order pairwise quality judgment and a quality winner scores `1.0` against `0.0`; quality ties are broken by response latency (the faster endpoint wins `1.0`, and identical latency scores `0.5`). When only one endpoint fails, the succeeding endpoint wins (`1.0` against `0.0`). Double failures and any pair containing a platform-voided call skip comparison and record no rating match.
+- Ratings finalize once per UTC day (`86,400` seconds) using weighted Glicko-2 (`tau = 0.5`). Inactive endpoints age their `rating_deviation` upward toward `350`.
+- Only distinct non-voided rating calls (excluding reference-selection calls and platform-voided calls) feed a period's reliability update: for `n` counted rating calls in the period with `failures` endpoint failures, `new_rate = (1 − w) × old_rate + w × (failures / n)`, where `w = 1 − 2^(−n / 20)` (`20`-invocation half-life).
+- Each endpoint's `effective_score` combines rating, uncertainty, and reliability:
+
+```text
+effective_score = rating − rating_deviation − 200 × smoothed_failure_rate
+```
+
+**Eligibility and share distribution**
+
+- A black-box miner is eligible for emission when its hotkey is currently registered on the subnet metagraph (excluding owner `uid=0`), has an active registered HTTPS endpoint, and matches its current on-chain registration block. Historical ratings never follow a hotkey into a new registration block. No minimum match count, winner-only cutoff, or minimum share floor applies.
+- The platform divides `black_pool` among all currently eligible black-box endpoints proportionally to an exponential curve over `effective_score` with a `100`-point doubling interval:
+
+```text
+relative_weight_i = 2^((effective_score_i − max_effective_score) / 100)
+black_share_i     = black_pool × relative_weight_i / sum(relative_weight)
+```
+
+A miner scoring `100` effective-score points above another miner earns twice that miner's share. Finalized daily rating updates change per-miner shares on the next weight read without changing `black_pool`.
+
+**Dual-track earning and burn rules**
+
+- **Same-hotkey dual earning:** White-box and black-box rewards are summed by hotkey. A hotkey that earns white-box rewards and also operates an eligible black-box endpoint receives both shares on its current UID.
+- **No redistribution on empty black-box set:** If `black_pool > 0` and no eligible black-box endpoints exist, the entire `black_pool` burns through owner `uid=0`—it is never redistributed back to white-box miners.
+- **White-box burn and no-white-source behavior:** Unregistered white-box hotkeys and unused white-box capacity (scaled by `1 − black_pool`) also burn through owner `uid=0`. Black-box rewards can still pay out when no recorded white-box source batch exists; in that case, the unused `1 − black_pool` white-box share burns through owner `uid=0`. Owner `uid=0` remainder burns miner emission and is never paid to the subnet owner.
 
 
 
