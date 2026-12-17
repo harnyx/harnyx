@@ -23,7 +23,6 @@ MINER_SELECTED_DECISION_PROVIDER_MODELS: Mapping[DecisionProviderName, tuple[str
         "cloudflare/clef-flash",
         "cloudflare/clef",
         "jaredpalmer/kev-4b",
-        "nace-ai/drex-v2.0",
         "respan/span-02",
     ),
     "ai_gateway": (),

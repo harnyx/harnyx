@@ -579,7 +579,6 @@ MINER_TOOL_DECISION_PRICING: Mapping[DecisionProviderName, Mapping[str, ModelPri
         "cloudflare/clef": ModelPricing(0.24, 0.0, 0.0),
         "jaredpalmer/kev-4b": ModelPricing(0.042, 0.0, 0.0),
         # Published model pages, verified 2026-10-19.
-        "nace-ai/drex-v2.0": ModelPricing(0.06, 0.0, 0.0),
         "respan/span-02": ModelPricing(0.01, 0.0, 0.0),
     },
     "ai_gateway": {},

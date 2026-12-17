@@ -16,7 +16,7 @@ pytestmark = [
 
 @pytest.mark.parametrize(
     "model",
-    ["cloudflare/clef-flash", "cloudflare/clef", "jaredpalmer/kev-4b", "nace-ai/drex-v2.0", "respan/span-02"],
+    ["cloudflare/clef-flash", "cloudflare/clef", "jaredpalmer/kev-4b", "respan/span-02"],
 )
 async def test_openrouter_decision_model_live(model: str) -> None:
     settings = LlmSettings()
