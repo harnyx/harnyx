@@ -82,7 +82,7 @@ uv sync --all-packages --dev
 
 ## How the subnet works today
 
-Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating (see [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration) and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)); black-box emission starts at 0% while emissions ramp separately. The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
+Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating; eligible black-box miners share 100% of the performance-earned black-box pool determined by daily reference-selection qualification and win rate against the white-box champion, and when no eligible black-box miners exist any earned black-box pool burns to owner UID 0 (see [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration) and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)). The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
 
 A **task** is one research-style query plus one stronger reference answer.
 
