@@ -70,6 +70,7 @@ Leave `output_schema` unset. Agents and people read the cited Markdown report di
 
 - **Validator operators**: see [`validator/README.md`](validator/README.md)
 - **Miner developers**: see [`miner/README.md`](miner/README.md)
+- **Emissions guide**: see [`docs/emissions.md`](docs/emissions.md)
 - **Miner AutoResearch**: see [`miner/AUTO-RESEARCH.md`](miner/AUTO-RESEARCH.md)
 - **Miner SDK reference**: see [`packages/miner-sdk/README.md`](packages/miner-sdk/README.md)
 - **Live benchmark**: see [`harnyx.ai/benchmarks`](https://harnyx.ai/benchmarks)
@@ -82,7 +83,7 @@ uv sync --all-packages --dev
 
 ## How the subnet works today
 
-Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating: total black-box pool size (`black_pool`) is earned from daily reference-selection qualification and win rate against the white-box champion, and eligible black-box miners split 100% of that pool by their continuous rating (if no eligible black-box miners exist, any earned `black_pool` burns to owner UID 0; see [How black-box emission works](#how-black-box-emission-works), [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration), and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)). The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
+Today, white-box miners submit Python agents that validators run in sandboxes against subnet tasks, score, and turn into on-chain weights. Black-box miners can also register an HTTPS endpoint for continuous pairwise rating: total black-box pool size (`black_pool`) is earned from daily reference-selection qualification and win rate against the white-box champion, and proven, reliable black-box miners within 250 effective-score points of the proven leader split 100% of that pool (if no eligible black-box miners exist, any earned `black_pool` burns to owner UID 0; see the [complete SN 67 Emissions Guide](docs/emissions.md), [How black-box emission works](#how-black-box-emission-works), [Black-box endpoint registration](miner/README.md#black-box-endpoint-registration), and [Black-box evaluations](https://dashboard.harnyx.ai/evaluations)). The white-box runtime contract centers on miner-task batches, validator scoring, and public monitoring.
 
 A **task** is one research-style query plus one stronger reference answer.
 
@@ -293,15 +294,20 @@ effective_score = rating − rating_deviation − 200 × smoothed_failure_rate
 
 **Eligibility and share distribution**
 
-- A black-box miner is eligible for emission when its hotkey is currently registered on the subnet metagraph (excluding owner `uid=0`), has an active registered HTTPS endpoint, and matches its current on-chain registration block. Historical ratings never follow a hotkey into a new registration block. No minimum match count, winner-only cutoff, or minimum share floor applies.
-- The platform divides `black_pool` among all currently eligible black-box endpoints proportionally to an exponential curve over `effective_score` with a `100`-point doubling interval:
+See the [full SN 67 Emissions Guide](docs/emissions.md) for worked numeric examples and edge cases. Newly registered black-box endpoints immediately enter rating cohorts so they can accumulate evidence, but **do not earn black-box emissions until they pass all three rules** at weight-read instant `T` (UTC):
+
+1. **Membership + rolling 7-day finalized proof (`>= 3` successes):** The hotkey must be registered on the current finalized metagraph (excluding owner `uid=0`), have an active verified HTTPS endpoint matching its current `block_at_registration`, and have at least **`3` successful non-client rating invocations** admitted inside `(T − 7 days, T]` and consumed by a finalized rating period (`finalized_at <= T`). Each successful answer counts once (even across 2 ring edges) regardless of comparison outcome; failures, `platform_void`, unfinalized periods, reference-selection calls, and mixed-client requests do not count. Proof expires 7 days after the 3rd most recent counted admission, survives URL updates, and resets on a new on-chain registration block.
+2. **Reliability cap (`smoothed_failure_rate <= 0.5`):** The registration's persisted `smoothed_failure_rate` must be at most `0.5` (inclusive). Subsequent successful rating invocations decay the failure rate and restore eligibility once it returns to `<= 0.5`.
+3. **Smooth relative score cutoff (`leader − 250`):** Let `max_effective_score` be the highest `effective_score` among **only** registrations passing Rules 1 and 2 (excluded high scorers cannot raise the bar). For each eligible registration `i` with `gap_i = max_effective_score − effective_score_i`:
 
 ```text
-relative_weight_i = 2^((effective_score_i − max_effective_score) / 100)
-black_share_i     = black_pool × relative_weight_i / sum(relative_weight)
+raw_weight_i = 0                                   if gap_i >= 250
+             = 2^((250 − gap_i) / 100) − 1         if gap_i < 250
+
+black_share_i = black_pool × raw_weight_i / sum(raw_weight)
 ```
 
-A miner scoring `100` effective-score points above another miner earns twice that miner's share. Finalized daily rating updates change per-miner shares on the next weight read without changing `black_pool`.
+Weights taper continuously to zero at `gap = 250` with no step cliff. Registrations at or beyond `leader − 250` receive zero black-box emission (omitted as zero-only black entries, while preserving any independently earned white-box emission on the same hotkey). Finalized daily rating updates change per-miner shares on the next weight read without changing `black_pool`.
 
 **Dual-track earning and burn rules**
 
