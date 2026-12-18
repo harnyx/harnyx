@@ -314,3 +314,31 @@ def test_capture_exception_for_status_only_sends_5xx(monkeypatch) -> None:
     sentry_mod.capture_exception_for_status(RuntimeError("boom"), status_code=500)
 
     assert [str(exc) for exc in captured] == ["boom"]
+
+
+def test_configure_sentry_sdk_and_from_env_support_local_variables_and_enable_logs_overrides(monkeypatch) -> None:
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_init(**kwargs: object) -> None:
+        captured_calls.append(dict(kwargs))
+
+    monkeypatch.setattr(sentry_mod, "sentry_init", _fake_init)
+    monkeypatch.setenv("SENTRY_DSN", "https://shared@example.invalid/1")
+    monkeypatch.setenv("SENTRY_ENABLE_LOGS", "true")
+
+    sentry_mod.configure_sentry_sdk(
+        dsn="https://shared@example.invalid/1",
+        observability=_observability(enable_logs=True),
+        include_local_variables=False,
+        enable_logs=False,
+    )
+    sentry_mod.configure_sentry_sdk_from_env(
+        dsn_env_var="SENTRY_DSN",
+        include_local_variables=False,
+        enable_logs=False,
+    )
+
+    assert len(captured_calls) == 2
+    for call in captured_calls:
+        assert call["include_local_variables"] is False
+        assert call["enable_logs"] is False

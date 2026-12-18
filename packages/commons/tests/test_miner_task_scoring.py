@@ -2157,6 +2157,102 @@ async def test_deep_f1_zero_recall_does_not_gate_pairwise_score() -> None:
         assert "https://norset.invalid/freight-2030.csv" in pairwise_request.messages[1].content[0].text
 
 
+async def test_judge_requests_disable_payload_observability_and_never_emit_sentinels_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Judge LLM calls must suppress payload DEBUG logs while preserving structured evidence."""
+    import json
+    import logging
+
+    from harnyx_commons.llm.provider import BaseLlmProvider
+    from harnyx_commons.observability.logging import ExtrasFormatter
+
+    sentinels = (
+        "JUDGE-PROMPT-SENTINEL-1",
+        "JUDGE-ANSWER-SENTINEL-2",
+        "JUDGE-REF-SENTINEL-3",
+        "JUDGE-RATIONALE-SENTINEL-4",
+    )
+    seen_requests: list[AbstractLlmRequest] = []
+
+    class _RecordingProvider(BaseLlmProvider):
+        def __init__(self) -> None:
+            super().__init__(provider_label="chutes")
+
+        async def _invoke(self, request: AbstractLlmRequest) -> LlmResponse:
+            seen_requests.append(request)
+            assert request.include_payloads_in_observability is False
+
+            async def _call(_req: AbstractLlmRequest) -> LlmResponse:
+                preferred = "first" if len(seen_requests) == 1 else "second"
+                payload_json = _PairwisePreference(preferred_position=preferred).model_dump_json(by_alias=True)
+                return LlmResponse(
+                    id=f"judge-resp-{len(seen_requests)}",
+                    choices=(
+                        LlmChoice(
+                            index=0,
+                            message=LlmChoiceMessage(
+                                role="assistant",
+                                content=(LlmMessageContentPart(type="text", text=payload_json),),
+                                reasoning=f"Judge rationale citing {sentinels[3]}",
+                            ),
+                        ),
+                    ),
+                    usage=LlmUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15, reasoning_tokens=12),
+                    metadata={"raw_response": {"sentinel": sentinels[3]}},
+                )
+
+            return await self._call_with_retry(
+                request,
+                call_coro=_call,
+                verifier=lambda _resp: (True, False, None),
+            )
+
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text=f"Customer private question {sentinels[0]}"),
+        reference_answer=ReferenceAnswer(text=f"Reference answer {sentinels[2]}"),
+    )
+    service = EvaluationScoringService(
+        llm_provider=_RecordingProvider(),
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    llm_logger = logging.getLogger("harnyx_commons.llm.calls")
+    previous_level = llm_logger.level
+    previous_propagate = llm_logger.propagate
+    llm_logger.addHandler(caplog.handler)
+    llm_logger.setLevel(logging.DEBUG)
+    llm_logger.propagate = False
+    try:
+        result = await service.score(
+            task=task,
+            response=Response(text=f"Miner response {sentinels[1]}"),
+        )
+    finally:
+        llm_logger.removeHandler(caplog.handler)
+        llm_logger.setLevel(previous_level)
+        llm_logger.propagate = previous_propagate
+
+    assert len(seen_requests) == 2
+    assert result.comparison_score == pytest.approx(1.0)
+    assert result.evaluation_trace is not None
+    assert result.evaluation_trace.scoring_judge_status == "ok"
+
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    formatter = ExtrasFormatter("%(message)s")
+    llm_records = [record for record in caplog.records if record.name == "harnyx_commons.llm.calls"]
+    assert any(record.msg == "llm.invoke.retry.complete" for record in llm_records)
+    assert not any(record.msg.endswith(".details") for record in llm_records)
+    serialized = "\n".join(formatter.format(record) for record in llm_records)
+    for sentinel in sentinels:
+        assert sentinel not in serialized
+    for line in serialized.splitlines():
+        parsed = json.loads(line)
+        assert "json_fields" not in parsed
+
+
 @pytest.mark.parametrize(
     ("expected_components", "excessive_components", "expected_f1"),
     [

@@ -720,3 +720,58 @@ def test_create_cgroup_probe_worker_uses_disjoint_labels_and_image_internal_agen
     assert options.env["AGENT_PATH"] == CGROUP_PROBE_AGENT_PATH
     assert options.env["SANDBOX_EVALUATION_RESOURCE_POLICY"] == "1"
     assert options.volumes == ()
+
+
+def test_validator_main_disables_uvicorn_access_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validator must disable uvicorn.access logs so raw unmatched URLs never bypass middleware redaction."""
+    import uvicorn
+
+    _import_server_with_captured_weight_worker_kwargs(monkeypatch)
+    module_name = "harnyx_validator.server"
+    original_module = sys.modules.pop(module_name, None)
+    try:
+        server = importlib.import_module(module_name)
+    finally:
+        sys.modules.pop(module_name, None)
+        if original_module is not None:
+            sys.modules[module_name] = original_module
+
+    registered: list[str] = []
+    monkeypatch.setattr(
+        server,
+        "_runtime",
+        SimpleNamespace(
+            settings=SimpleNamespace(rpc_listen_host="127.0.0.1", rpc_port=8100),
+            register_with_platform=lambda: registered.append("registered"),
+            status_provider=SimpleNamespace(
+                mark_platform_registration_succeeded=lambda: registered.append("succeeded"),
+                mark_platform_registration_failed=lambda msg: registered.append(f"failed:{msg}"),
+            ),
+        ),
+    )
+
+    captured_config: dict[str, object] = {}
+
+    class _FakeConfig:
+        def __init__(self, app: object, **kwargs: object) -> None:
+            captured_config["app"] = app
+            captured_config.update(kwargs)
+
+    class _FakeServer:
+        def __init__(self, config: object) -> None:
+            self.config = config
+            self.started = False
+            self.should_exit = False
+
+        async def serve(self) -> None:
+            self.started = True
+
+    monkeypatch.setattr(uvicorn, "Config", _FakeConfig)
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+
+    server.main()
+
+    assert captured_config["app"] is server.app
+    assert captured_config["log_config"] is None
+    assert captured_config["access_log"] is False
+    assert registered == ["registered", "succeeded"]

@@ -70,15 +70,15 @@ class RatingCompetitionWorker:
                 capture_exception(exc)
                 del self._completed[comparison_id]
                 self._delivery_failed.add(comparison_id)
-                logger.exception(
+                logger.error(
                     "rating result delivery permanently rejected; automatic judging and delivery stopped",
-                    extra={"comparison_id": str(comparison_id)},
+                    extra={"data": {"comparison_id": str(comparison_id), "error_class": type(exc).__name__}},
                 )
             except Exception as exc:
                 capture_exception(exc)
-                logger.exception(
+                logger.error(
                     "rating result delivery failed; retaining completed result",
-                    extra={"comparison_id": str(comparison_id)},
+                    extra={"data": {"comparison_id": str(comparison_id), "error_class": type(exc).__name__}},
                 )
             else:
                 del self._completed[comparison_id]
@@ -108,9 +108,15 @@ class RatingCompetitionWorker:
                 return await self._service.judge(work)
             except Exception as exc:
                 capture_exception(exc)
-                logger.exception(
+                logger.error(
                     "rating comparison judging failed; retaining work for retry",
-                    extra={"comparison_id": str(work.comparison_id), "retry_delay_seconds": delay},
+                    extra={
+                        "data": {
+                            "comparison_id": str(work.comparison_id),
+                            "error_class": type(exc).__name__,
+                            "retry_delay_seconds": delay,
+                        }
+                    },
                 )
             # The task keeps its capacity slot while waiting; other tasks remain independent.
             await asyncio.sleep(delay)
@@ -122,7 +128,10 @@ class RatingCompetitionWorker:
                 await self.tick()
             except Exception as exc:
                 capture_exception(exc)
-                logger.exception("rating comparison polling failed")
+                logger.error(
+                    "rating comparison polling failed",
+                    extra={"data": {"error_class": type(exc).__name__}},
+                )
             try:
                 await asyncio.wait_for(self._stop.wait(), self._poll_interval_seconds)
             except TimeoutError:

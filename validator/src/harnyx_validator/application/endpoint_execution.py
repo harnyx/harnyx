@@ -154,9 +154,10 @@ class ValidatorEndpointExecution:
             await self._continue(item)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception(
-                "endpoint execution interrupted", extra={"assignment_id": str(item.authority.assignment_id)}
+        except Exception as exc:
+            logger.error(
+                "endpoint execution interrupted",
+                extra={"data": {"assignment_id": str(item.authority.assignment_id), "error_class": type(exc).__name__}},
             )
 
     async def _continue(self, item: _Execution) -> None:

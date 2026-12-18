@@ -585,3 +585,88 @@ async def test_idle_worker_never_judges_or_submits():
     await worker.tick()
     service.judge.assert_not_awaited()
     platform.submit_rating_judgment.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_validator_rating_worker_logs_emit_metadata_only_across_poll_judge_and_delivery_failures(
+    monkeypatch,
+    caplog,
+):
+    """Serialized polling, judging, and delivery logs must never leak prompt/schema/answer/citation/rationale."""
+    import json
+    import logging
+
+    from harnyx_commons.observability.logging import ExtrasFormatter
+    from harnyx_validator.application.ports.platform import RatingJudgmentDeliveryRejectedError
+
+    sentinels = (
+        "VWORKER-PROMPT-1",
+        "VWORKER-SCHEMA-2",
+        "VWORKER-ANSWER-3",
+        "VWORKER-CITATION-4",
+        "VWORKER-RATIONALE-5",
+    )
+    monkeypatch.setattr("harnyx_commons.observability.sentry._capture_exception", Mock())
+
+    # 1. Polling failure (malformed poll response / connection failure containing sentinels).
+    class FailingPollPlatform:
+        async def poll_rating_comparisons(self, **_kwargs):
+            poll_worker._stop.set()
+            raise ValueError(f"malformed poll body: {' '.join(sentinels)}")
+
+    poll_worker = RatingCompetitionWorker(FailingPollPlatform(), object())
+
+    # 2. Judging failure + delivery failures (transient then permanent rejection).
+    query = Query(text=sentinels[0])
+    work = RatingWork(comparison_id=uuid4(), query=query, first=_answer(query), second=_answer(query))
+    judgment = RatingJudgment(comparison_id=work.comparison_id, quality_result=1, two_order_evidence=_evidence())
+    judge_attempts = 0
+    submit_attempts = 0
+
+    class FlakyService:
+        async def judge(self, _item):
+            nonlocal judge_attempts
+            judge_attempts += 1
+            if judge_attempts == 1:
+                raise RuntimeError(f"judge error with {' '.join(sentinels)}")
+            return judgment
+
+    class FlakyDeliveryPlatform:
+        async def poll_rating_comparisons(self, **_kwargs):
+            return RatingWorkPage(items=(work,))
+
+        async def submit_rating_judgment(self, _result):
+            nonlocal submit_attempts
+            submit_attempts += 1
+            if submit_attempts == 1:
+                raise ConnectionError(f"transient delivery error {' '.join(sentinels)}")
+            raise RatingJudgmentDeliveryRejectedError(f"permanent rejection {' '.join(sentinels)}")
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    logger = logging.getLogger("harnyx_validator.runtime.rating_competition_worker")
+    caplog.set_level(logging.ERROR, logger=logger.name)
+
+    await poll_worker._run()
+    worker = RatingCompetitionWorker(FlakyDeliveryPlatform(), FlakyService())
+    await worker.tick()
+    await asyncio.gather(*tuple(worker._active.values()))
+    await worker.tick()
+    await asyncio.gather(*tuple(worker._submissions.values()), return_exceptions=True)
+    await worker.tick()
+    await asyncio.gather(*tuple(worker._submissions.values()), return_exceptions=True)
+    await worker.tick()
+
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    formatter = ExtrasFormatter("%(message)s")
+    serialized_records = [
+        formatter.format(record) for record in caplog.records if record.name == logger.name
+    ]
+    assert len(serialized_records) == 4
+    combined = "\n".join(serialized_records)
+    for sentinel in sentinels:
+        assert sentinel not in combined
+    error_classes = [json.loads(line)["data"]["error_class"] for line in serialized_records]
+    assert error_classes == ["ValueError", "RuntimeError", "ConnectionError", "RatingJudgmentDeliveryRejectedError"]

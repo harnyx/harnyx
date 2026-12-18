@@ -129,3 +129,131 @@ def test_request_logging_middleware_downgrades_healthy_probe_paths_to_debug(capl
     assert ready_log.levelno == logging.INFO
     assert ready_log.data["path"] == "/readyz"
     assert ready_log.data["status_code"] == 503
+
+
+def test_validator_middleware_redacts_endpoint_assignments_and_rejects_untrusted_request_ids(
+    caplog,
+    monkeypatch,
+) -> None:
+    import json
+
+    from harnyx_commons.observability.logging import ExtrasFormatter
+
+    app = FastAPI()
+    app.middleware("http")(request_logging_middleware)
+
+    sentinels = (
+        "VAL-HTTP-BODY-1",
+        "VAL-HTTP-QKEY-2",
+        "VAL-HTTP-QVAL-3",
+        "VAL-HTTP-PATHSEG-4",
+        "VAL-HTTP-EXC-5",
+        "VAL-HTTP-REQID-6",
+    )
+
+    @app.post("/validator/endpoint-assignments/{assignment_id}/callback")
+    async def explode(assignment_id: str) -> dict[str, bool]:
+        _ = assignment_id
+        raise RuntimeError(f"leaked {sentinels[4]}")
+
+    cleanup = _capture_http_logs(caplog, logging.INFO)
+    try:
+        # raise_server_exceptions=True verifies sensitive 500s do not rethrow to Uvicorn.
+        client = TestClient(app, raise_server_exceptions=True)
+        response = client.post(
+            f"/validator/endpoint-assignments/{sentinels[3]}/callback",
+            params={sentinels[1]: sentinels[2]},
+            headers={"x-request-id": sentinels[5]},
+            json={"answer": sentinels[0]},
+        )
+    finally:
+        cleanup()
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal Server Error"}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["x-request-id"] != sentinels[5]
+    assert len(response.headers["x-request-id"]) == 32
+
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    formatter = ExtrasFormatter("%(message)s")
+    records = [record for record in caplog.records if record.name == "harnyx_validator.http"]
+    assert [record.msg for record in records] == ["request_failed", "request_completed"]
+    serialized = "\n".join(formatter.format(record) for record in records)
+    for sentinel in sentinels:
+        assert sentinel not in serialized
+
+    failed_json, completed_json = [json.loads(formatter.format(record)) for record in records]
+    assert "exception" not in failed_json
+    assert failed_json["data"]["path"] == "/validator/endpoint-assignments/{assignment_id}/callback"
+    assert failed_json["data"]["request_line"] == "POST /validator/endpoint-assignments/{assignment_id}/callback"
+    assert failed_json["data"]["error_class"] == "RuntimeError"
+    assert "query_params" not in failed_json["data"]
+    assert completed_json["data"]["path"] == "/validator/endpoint-assignments/{assignment_id}/callback"
+    assert completed_json["data"]["request_line"] == "POST /validator/endpoint-assignments/{assignment_id}/callback"
+    assert completed_json["data"]["body"] == "<redacted>"
+    assert "query_params" not in completed_json["data"]
+
+
+def test_validator_middleware_unmatched_routes_404_and_500_log_unmatched_without_query_or_rethrow(
+    caplog,
+    monkeypatch,
+) -> None:
+    import json
+
+    from harnyx_commons.observability.logging import ExtrasFormatter
+
+    sentinels = (
+        "VAL-UNMATCHED-PATH-1",
+        "VAL-UNMATCHED-QKEY-2",
+        "VAL-UNMATCHED-QVAL-3",
+        "VAL-UNMATCHED-BODY-4",
+        "VAL-UNMATCHED-EXC-5",
+    )
+
+    # 1. Unmatched 404
+    app_404 = FastAPI()
+    app_404.middleware("http")(request_logging_middleware)
+
+    # 2. Unmatched pre-route 500
+    app_500 = FastAPI()
+
+    @app_500.middleware("http")
+    async def explode_before_match(request, call_next):
+        _ = (request, call_next)
+        raise RuntimeError(f"pre-route boom {sentinels[4]}")
+
+    app_500.middleware("http")(request_logging_middleware)
+
+    cleanup = _capture_http_logs(caplog, logging.INFO)
+    try:
+        resp_404 = TestClient(app_404, raise_server_exceptions=True).post(
+            f"/unknown/{sentinels[0]}",
+            params={sentinels[1]: sentinels[2]},
+            json={"prompt": sentinels[3]},
+        )
+        resp_500 = TestClient(app_500, raise_server_exceptions=True).post(
+            f"/unknown/{sentinels[0]}",
+            params={sentinels[1]: sentinels[2]},
+            json={"prompt": sentinels[3]},
+        )
+    finally:
+        cleanup()
+
+    assert resp_404.status_code == 404
+    assert resp_500.status_code == 500
+    assert resp_500.json() == {"detail": "Internal Server Error"}
+
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    formatter = ExtrasFormatter("%(message)s")
+    records = [record for record in caplog.records if record.name == "harnyx_validator.http"]
+    assert len(records) == 3  # 404 completed + 500 failed + 500 completed
+    serialized = "\n".join(formatter.format(record) for record in records)
+    for sentinel in sentinels:
+        assert sentinel not in serialized
+    for record in records:
+        parsed = json.loads(formatter.format(record))
+        assert parsed["data"]["path"] == "<unmatched>"
+        assert parsed["data"]["request_line"] == "POST <unmatched>"
+        assert "query_params" not in parsed["data"]
+        assert "exception" not in parsed

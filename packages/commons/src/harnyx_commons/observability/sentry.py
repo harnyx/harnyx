@@ -23,6 +23,8 @@ def configure_sentry_sdk(
     observability: ObservabilitySettings,
     before_send: SentryEventFilter | None = None,
     before_send_transaction: SentryEventFilter | None = None,
+    include_local_variables: bool | None = None,
+    enable_logs: bool | None = None,
 ) -> None:
     _configure_sentry_sdk(
         dsn=dsn,
@@ -30,10 +32,11 @@ def configure_sentry_sdk(
         release=_clean_optional(observability.sentry_release),
         traces_sample_rate=observability.sentry_traces_sample_rate,
         send_default_pii=observability.sentry_send_default_pii,
-        enable_logs=observability.sentry_enable_logs,
+        enable_logs=observability.sentry_enable_logs if enable_logs is None else enable_logs,
         debug=observability.sentry_debug,
         before_send=before_send,
         before_send_transaction=before_send_transaction,
+        include_local_variables=include_local_variables,
     )
 
 
@@ -42,6 +45,8 @@ def configure_sentry_sdk_from_env(
     dsn_env_var: str,
     before_send: SentryEventFilter | None = None,
     before_send_transaction: SentryEventFilter | None = None,
+    include_local_variables: bool | None = None,
+    enable_logs: bool | None = None,
 ) -> None:
     dotenv_env = _dotenv_bootstrap_env()
     _configure_sentry_sdk(
@@ -50,10 +55,15 @@ def configure_sentry_sdk_from_env(
         release=_clean_optional(_bootstrap_env_value("SENTRY_RELEASE", dotenv_env)),
         traces_sample_rate=_clean_sample_rate(_bootstrap_env_value("SENTRY_TRACES_SAMPLE_RATE", dotenv_env)),
         send_default_pii=_clean_bool(_bootstrap_env_value("SENTRY_SEND_DEFAULT_PII", dotenv_env)),
-        enable_logs=_clean_bool(_bootstrap_env_value("SENTRY_ENABLE_LOGS", dotenv_env)),
+        enable_logs=(
+            _clean_bool(_bootstrap_env_value("SENTRY_ENABLE_LOGS", dotenv_env))
+            if enable_logs is None
+            else enable_logs
+        ),
         debug=_clean_bool(_bootstrap_env_value("SENTRY_DEBUG", dotenv_env)),
         before_send=before_send,
         before_send_transaction=before_send_transaction,
+        include_local_variables=include_local_variables,
     )
 
 
@@ -68,9 +78,14 @@ def _configure_sentry_sdk(
     debug: bool,
     before_send: SentryEventFilter | None,
     before_send_transaction: SentryEventFilter | None,
+    include_local_variables: bool | None = None,
 ) -> None:
     if dsn == "":
         return
+
+    extra_options: dict[str, Any] = {}
+    if include_local_variables is not None:
+        extra_options["include_local_variables"] = include_local_variables
 
     sentry_init(
         dsn=dsn,
@@ -83,6 +98,7 @@ def _configure_sentry_sdk(
         disabled_integrations=[LoggingIntegration],
         before_send=before_send,
         before_send_transaction=before_send_transaction,
+        **extra_options,
     )
 
 

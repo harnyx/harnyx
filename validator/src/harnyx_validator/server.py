@@ -201,6 +201,7 @@ def main() -> None:
         timeout_graceful_shutdown=WORKER_STOP_TIMEOUT_SECONDS,
         # logging already setup
         log_config=None,
+        access_log=False,
     )
     server = uvicorn.Server(config)
 

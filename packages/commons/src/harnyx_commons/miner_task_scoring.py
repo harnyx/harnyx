@@ -782,6 +782,7 @@ class EvaluationScoringService:
             retry_policy=self._config.retry_policy,
             use_case=use_case,
             internal_metadata=internal_metadata,
+            include_payloads_in_observability=False,
         )
 
 
