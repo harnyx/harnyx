@@ -112,7 +112,7 @@ Black-box endpoints are evaluated continuously through pairwise rating rounds.
   - `effective_score = 1150.0`
 - Updating an endpoint URL preserves the current registration, rating, and emission proof. Re-registering on-chain at a new registration block creates a new registration with fresh initial rating state and zero emission proof.
 
-### Pairing, judging, and daily Glicko-2 updates
+### Pairing, judging, and Glicko-2 updates
 
 - **Cohort selection:** Requires at least `2` participating endpoints. Groups include all participating endpoints when `<= 10`; above `10`, the Platform selects the top `10` independent Thompson draws `Normal(rating, rating_deviation) − 200 × smoothed_failure_rate`. Newly registered endpoints immediately enter rating cohorts so they can accumulate evidence.
 - **Ring pairing:** Endpoints in a group are arranged in a randomized ring (`weight = 1.0` for 2 endpoints; `weight = 0.5` per edge for 3–10 endpoints, giving each endpoint total match weight `1.0` per group).
@@ -120,7 +120,7 @@ Black-box endpoints are evaluated continuously through pairwise rating rounds.
   - Both succeed → two-order pairwise quality judgment (`1.0` vs `0.0`); quality draws break by lower response latency (`1.0` vs `0.0`, or `0.5` on identical latency).
   - One succeeds, one fails → succeeding endpoint wins (`1.0` vs `0.0`) without LLM judging.
   - Both fail, or either assignment is `platform_void` → skipped (no rating match recorded).
-- **Daily rating periods:** In production, rating-period boundaries occur once per UTC day (`86,400` seconds, aligned to `00:00 UTC`), and the Platform scheduler finalizes each due period afterward using weighted Glicko-2 (`tau = 0.5`). Endpoints with no matches in a period age `rating_deviation` upward toward `350.0`.
+- **4-hour rating periods:** In production, rating-period boundaries occur every 4 hours UTC (`14,400` seconds: `00:00`, `04:00`, `08:00`, `12:00`, `16:00`, `20:00 UTC`), and the Platform scheduler finalizes each due period afterward using weighted Glicko-2 (`tau = 0.5`). Endpoints with no matches in a period age `rating_deviation` upward toward `350.0` proportionally to elapsed time.
 - **Smoothed failure rate:** Counts each distinct non-voided rating invocation once per period (excluding reference-selection calls and `platform_void`). For `n` counted invocations with `failures` endpoint failures:
 
 ```text
@@ -147,18 +147,18 @@ The registration must:
 2. Match its hotkey's current on-chain `block_at_registration` in the accepted finalized metagraph snapshot.
 3. Not map to owner `uid=0`.
 
-### Rule 1: Rolling 7-day finalized proof (`>= 3` successes)
+### Rule 1: Rolling 7-day finalized proof (`>= 2` successes)
 
-The current registration must have at least **`3` successful non-client rating invocations** that satisfy both:
+The current registration must have at least **`2` successful non-client rating invocations** that satisfy both:
 
 - **Recency (by evaluation admission time):** `T − 7 days < admitted_at <= T`
 - **Finalization:** Consumed by a finalized rating period with `finalized_at <= T`
 
 Important details:
-- **Admission time governs expiry:** If the 3rd most recent counted success was admitted at `t_3`, proof expires at `t_3 + 7 days` (`t_3 + 7 days > T` required). A late catch-up period after downtime cannot make old answers fresh.
+- **Admission time governs expiry:** If the 2nd most recent counted success was admitted at `t_2`, proof expires at `t_2 + 7 days` (`t_2 + 7 days > T` required). A late catch-up period after downtime cannot make old answers fresh.
 - **Counted once per answer:** Each successful rating invocation counts once even when it participates in two ring comparison edges. Winning a comparison or waiting for a quality judgment is not required — invocation accounting is independent of comparison judging.
 - **Exclusions:** Failed invocations (`endpoint_failed`), `platform_void`, unfinalized periods, reference-selection calls, and any evaluation request containing a client-selected assignment do not count.
-- **Timing for new miners:** In production, rating-period boundaries occur once daily at `00:00 UTC` (`86,400`-second cadence), and the Platform scheduler finalizes each due period afterward (recording `finalized_at >= ends_at`, which must satisfy `finalized_at <= T` for proof credit). The 3 required successes can span one or more finalized rating periods within the rolling 7-day window (for example, 1 yesterday and 2 today), as long as each consuming period has `finalized_at <= T`. With a randomized target of `8` rating invocations per miner per day (requiring `>= 2` participating endpoints, capped at `120` groups/day across the network), qualification still waits for the scheduler to finalize the period(s) consuming those 3 calls and is not guaranteed immediately after registration.
+- **Timing for new miners:** In production, rating-period boundaries occur every 4 hours UTC (`14,400`-second cadence: `00:00`, `04:00`, `08:00`, `12:00`, `16:00`, `20:00 UTC`), and the Platform scheduler finalizes each due period afterward (recording `finalized_at >= ends_at`, which must satisfy `finalized_at <= T` for proof credit). The 2 required successes can span one or more finalized rating periods within the rolling 7-day window (for example, 1 in an earlier 4-hour period and 1 in a later period), as long as each consuming period has `finalized_at <= T`. With a randomized target of `12` rating invocations per miner per day (requiring `>= 2` participating endpoints, capped at `120` groups/day across the network), qualification still waits for the scheduler to finalize the period(s) consuming those 2 calls and is not guaranteed immediately after registration.
 - **URL changes vs re-registration:** Updating the endpoint URL keeps existing proof; re-registering on-chain at a new block resets proof to zero.
 
 ### Rule 2: Reliability cap (`smoothed_failure_rate <= 0.5`)
@@ -187,7 +187,7 @@ black_share_i = black_pool × raw_weight_i / sum(raw_weight)
 - **Continuous taper to zero:** Weight tapers smoothly to `0` at `gap = 250` with no step discontinuity. Registrations at or beyond `leader − 250` receive `0` black-box emission and are omitted as zero-only black entries (while retaining any independently earned white-box emission on the same hotkey).
 - **Leader weight:** The leader always has `raw_weight = 2^2.5 − 1 ≈ 4.6569`. A sole eligible miner receives `100%` of `black_pool`; `N` tied leaders alone receive `1/N` each; tied leaders with lower positive followers split equally with each other.
 - **Monitoring count:** `eligible_black_count` in monitoring reports the number of registrations passing membership + Rules 1 and 2 (before the `250`-point cutoff), and is `null` when `black_pool = 0`.
-- **Daily updates:** Finalized rating updates change per-miner shares on the next weight read without changing `black_pool`.
+- **Periodic updates:** Finalized rating updates change per-miner shares on the next weight read without changing `black_pool`.
 
 | Gap behind proven leader (`max_score − effective_score`) | `raw_weight` | Relative to leader |
 | ---: | ---: | ---: |
@@ -236,8 +236,8 @@ black_share_i = black_pool × raw_weight_i / sum(raw_weight)
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
 | `B1` (same hotkey as `W3`) | `1400` | `5` | `0.02` | Eligible | `0` | `4.6569` | `70.20%` | `13.69%` |
 | `B2` | `1300` | `3` | `0.10` | Eligible | `100` | `1.8284` | `27.56%` | `5.37%` |
-| `B3` | `1170` | `3` | `0.00` | Eligible | `230` | `0.1487` | `2.24%` | `0.44%` |
-| `B4` | `1150` | `3` | `0.00` | Eligible, cut off | `250` | `0.0000` | `0.00%` | `0.00%` |
+| `B3` | `1170` | `2` | `0.00` | Eligible | `230` | `0.1487` | `2.24%` | `0.44%` |
+| `B4` | `1150` | `2` | `0.00` | Eligible, cut off | `250` | `0.0000` | `0.00%` | `0.00%` |
 | `B5` (newly registered) | `1150` | `0` | `0.00` | Excluded (Rule 1) | — | — | `0.00%` | `0.00%` |
 | `B6` (high score, unreliable) | `1450` | `6` | `0.55` | Excluded (Rule 2) | — | — | `0.00%` | `0.00%` |
 
@@ -257,7 +257,7 @@ Notice:
 
 ### Example B: Positive `black_pool` with zero proven black-box miners
 
-Suppose `black_pool = 14.07%` (`white_scale = 85.93%`), white-box allocations sum to `100%` of registered hotkeys, and all registered black-box endpoints currently have fewer than `3` finalized successes in the last 7 days:
+Suppose `black_pool = 14.07%` (`white_scale = 85.93%`), white-box allocations sum to `100%` of registered hotkeys, and all registered black-box endpoints currently have fewer than `2` finalized successes in the last 7 days:
 - `eligible_black_count = 0`
 - White-box miners receive `85.93%` (scaled down by `1 − 0.1407`, unchanged by the empty black set)
 - Black-box miners receive `0.00%`
