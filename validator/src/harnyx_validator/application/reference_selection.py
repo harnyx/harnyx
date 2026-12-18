@@ -1,4 +1,4 @@
-"""Validator-owned comparison of an endpoint answer to the dataset reference."""
+"""Validator-owned F1-gated comparison of an endpoint answer to the dataset reference."""
 
 import asyncio
 
@@ -14,4 +14,7 @@ class ReferenceJudge:
 
     async def judge(self, request: ReferenceSelectionRequest) -> ScoreBreakdown:
         response = await asyncio.to_thread(verified_endpoint_answer, request.candidate, request.task.query)
-        return validate_reference_result(await self._scoring.score_reference(task=request.task, response=response))
+        return validate_reference_result(
+            await self._scoring.score_reference(task=request.task, response=response),
+            reference_answer=request.task.reference_answer,
+        )

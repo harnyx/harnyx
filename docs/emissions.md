@@ -22,8 +22,8 @@ Every saved white-box allocation (Overall champion, F1 champion, participant sha
 
 `black_pool` comes from the latest published complete reference-evaluation summary (from completed, non-failed white-box source batches, ordered by batch creation time descending and batch ID descending). Failed or incomplete batches never overwrite it.
 
-1. **Reference qualification:** For each task in that batch, up to `3` participating black-box endpoints (ranked by `effective_score` descending, with random tie-breaking) produce candidate answers. Candidates are judged in rank order against the generated reference answer in a two-order pairwise judgment. The first candidate that beats or ties it (`comparison_score >= 0.5`) qualifies and becomes that task's reference answer.
-2. **Qualification rate:** `qualification_rate = qualified_tasks / total_tasks` (in `[0, 1]`).
+1. **Reference qualification:** For each deep (`fast=false`) task in that batch, up to `3` participating black-box endpoints (ranked by `effective_score` descending, with random tie-breaking) produce candidate answers (`fast=true` tasks keep their generated dataset reference). Candidates are judged in rank order against the generated reference answer: each candidate must first achieve exact dataset correctness (`f1_score == 1.0`), then enters a two-order pairwise judgment (candidates below `1.0` fail with `comparison_score = 0.0` without pairwise judging). The first candidate that passes F1 and beats or ties the dataset reference in pairwise judging (`comparison_score >= 0.5`) qualifies and becomes that task's reference answer.
+2. **Qualification rate:** `qualification_rate = qualified_tasks / total_tasks` (in `[0, 1]`, where `total_tasks` includes all batch tasks, both deep and fast).
 3. **Win rate:** `win_rate = 1 − mean(Overall champion's per-task validator medians on qualified tasks)` (in `[0, 1]`). It measures how much score margin the white-box Overall champion gives up on qualified tasks against the black-box references.
 4. **Pool formula:** If no completed summary exists or `qualification_rate = 0`, `black_pool = 0`. Otherwise:
 

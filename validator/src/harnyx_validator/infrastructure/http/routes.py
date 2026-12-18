@@ -385,7 +385,10 @@ def add_control_routes(
     @app.post(
         "/validator/miner-task-batches/{batch_id}/reference-selection",
         response_model=ScoreBreakdown,
-        description="Compare a signed endpoint answer against the dataset reference in both orders.",
+        description=(
+            "Gate a signed endpoint answer on exact dataset F1 before comparing it against the dataset "
+            "reference in both orders."
+        ),
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -406,7 +409,11 @@ def add_control_routes(
         try:
             payload = ReferenceSelectionRequest.model_validate_json(await request.body(), strict=True)
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            detail = "; ".join(
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" if err["loc"] else err["msg"]
+                for err in exc.errors(include_input=False)
+            )
+            raise HTTPException(status_code=422, detail=detail) from exc
         if batch_id != payload.batch_id:
             raise HTTPException(status_code=422, detail="reference batch identity mismatch")
         if deps.reference_judge is None:

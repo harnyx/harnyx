@@ -465,10 +465,10 @@ class EvaluationScoringService:
             ),
         )
 
-    async def score_reference(
+    async def score_pairwise_reference(
         self, *, task: MinerTask | PublicMinerTask, response: Response
     ) -> ScoreBreakdown:
-        """Always use both pairwise orders, including FAST reference selection."""
+        """Compare an answer against a reference in both pairwise orders, including FAST queries."""
         result = await self._score_pairwise(
             query=task.query,
             miner_response=response,
@@ -479,6 +479,45 @@ class EvaluationScoringService:
             total_score=result.comparison_score,
             scoring_version=self._config.scoring_version,
             reasoning=result.reasoning,
+        )
+
+    async def score_reference(
+        self, *, task: MinerTask, response: Response
+    ) -> ScoreBreakdown:
+        """Gate deep reference selection on exact dataset F1 before two-order pairwise judging."""
+        if task.query.fast:
+            raise ValueError("reference selection only supports deep (fast=False) tasks")
+        f1_result = await self._score_fast(
+            query=task.query,
+            miner_response=response,
+            reference_response=task.reference_answer,
+            include_f1_evidence=True,
+        )
+        evidence = f1_result.score_breakdown.f1_score_evidence
+        f1_score = f1_result.score_breakdown.f1_score
+        if evidence is None or f1_score is None:
+            raise ValueError("F1 scorer did not return component evidence")
+        if f1_score != 1.0:
+            return ScoreBreakdown(
+                comparison_score=0.0,
+                total_score=0.0,
+                scoring_version=F1_DEEP_SCORING_VERSION,
+                reasoning=None,
+                f1_score=f1_score,
+                f1_score_evidence=evidence,
+            )
+        result = await self._score_pairwise(
+            query=task.query,
+            miner_response=response,
+            reference_response=task.reference_answer,
+        )
+        return ScoreBreakdown(
+            comparison_score=result.comparison_score,
+            total_score=result.comparison_score,
+            scoring_version=F1_DEEP_SCORING_VERSION,
+            reasoning=result.reasoning,
+            f1_score=f1_score,
+            f1_score_evidence=evidence,
         )
 
     async def compare_quality(self, *, query: Query, first: Response, second: Response) -> RatingQualityEvidence:

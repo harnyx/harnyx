@@ -10,6 +10,7 @@ from pydantic import SecretStr
 
 import harnyx_commons.miner_task_scoring as miner_task_scoring
 from harnyx_commons.domain.miner_task import (
+    F1_DEEP_SCORING_VERSION,
     AnswerCitation,
     CitationExcerpt,
     MinerTask,
@@ -2052,21 +2053,52 @@ async def test_shared_pairwise_callers_apply_v2_1_prompt_with_swapped_orders_and
     assert score_result.total_score == pytest.approx(0.5)
     _assert_swapped_v2_1_requests(score_llm.requests, "Same answer.", "Same answer.")
 
-    # 2. Reference selection (fast=True still uses both pairwise orders; tie -> 0.5)
-    ref_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
+    # 2a. Reference selection (deep task: F1 == 1.0 gate then swapped pairwise orders; tie -> 0.5)
+    ref_llm = FastSequenceLlmProvider(
+        [
+            _fast_response(
+                expected_components=[{"component_id": "port", "status": "correct"}],
+                excessive_components=[],
+            ),
+            _pairwise_response(preferred_position="first", reasoning_text=None, reasoning_tokens=None),
+            _pairwise_response(preferred_position="first", reasoning_text=None, reasoning_tokens=None),
+        ]
+    )
     ref_service = EvaluationScoringService(
         llm_provider=ref_llm,
         config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
     )
     ref_task = MinerTask(
         task_id=uuid4(),
-        query=Query(text="Top port?", fast=True),
+        query=Query(text="Top port?", fast=False),
         reference_answer=ReferenceAnswer(text="Reference port."),
     )
     ref_result = await ref_service.score_reference(task=ref_task, response=Response(text="Candidate port."))
     assert ref_result.comparison_score == pytest.approx(0.5)
     assert ref_result.total_score == pytest.approx(0.5)
-    _assert_swapped_v2_1_requests(ref_llm.requests, "Candidate port.", "Reference port.")
+    assert ref_result.f1_score == pytest.approx(1.0)
+    assert ref_result.f1_score_evidence is not None
+    assert ref_result.scoring_version == F1_DEEP_SCORING_VERSION
+    assert ref_llm.requests[0].use_case == "miner_task_fast_correctness_judge"
+    _assert_swapped_v2_1_requests(ref_llm.requests[1:], "Candidate port.", "Reference port.")
+
+    # 2b. Local pairwise reference helper (fast=True still uses both pairwise orders; tie -> 0.5)
+    local_ref_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
+    local_ref_service = EvaluationScoringService(
+        llm_provider=local_ref_llm,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    local_ref_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Top port?", fast=True),
+        reference_answer=ReferenceAnswer(text="Reference port."),
+    )
+    local_ref_result = await local_ref_service.score_pairwise_reference(
+        task=local_ref_task, response=Response(text="Candidate port.")
+    )
+    assert local_ref_result.comparison_score == pytest.approx(0.5)
+    assert local_ref_result.total_score == pytest.approx(0.5)
+    _assert_swapped_v2_1_requests(local_ref_llm.requests, "Candidate port.", "Reference port.")
 
     # 3. Rating quality comparison (fast=True still uses both pairwise orders; tie -> quality_result == 0)
     rating_llm = StubLlmProvider([("first", None, None), ("first", None, None)])
@@ -2123,3 +2155,400 @@ async def test_deep_f1_zero_recall_does_not_gate_pairwise_score() -> None:
     assert result.scoring_version == "f1-deep-v1"
     for pairwise_request in provider.requests[1:]:
         assert "https://norset.invalid/freight-2030.csv" in pairwise_request.messages[1].content[0].text
+
+
+@pytest.mark.parametrize(
+    ("expected_components", "excessive_components", "expected_f1"),
+    [
+        # 2/3 correct with 1 omission -> F1 = 0.8
+        (
+            [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+                {"component_id": "c3", "status": "omitted"},
+            ],
+            [],
+            0.8,
+        ),
+        # 2/3 correct with 1 wrong attempt -> F1 = 0.666667
+        (
+            [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+                {"component_id": "c3", "status": "incorrect_attempted"},
+            ],
+            [],
+            0.666667,
+        ),
+        # 3/3 correct with 1 excessive -> F1 = 0.857143
+        (
+            [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+                {"component_id": "c3", "status": "correct"},
+            ],
+            [{"component_id": "extra_claim"}],
+            0.857143,
+        ),
+        # 0/3 correct -> F1 = 0.0
+        (
+            [
+                {"component_id": "c1", "status": "omitted"},
+                {"component_id": "c2", "status": "omitted"},
+                {"component_id": "c3", "status": "omitted"},
+            ],
+            [],
+            0.0,
+        ),
+    ],
+)
+async def test_score_reference_short_circuits_pairwise_when_f1_below_one(
+    expected_components: list[dict[str, str]],
+    excessive_components: list[dict[str, str]],
+    expected_f1: float,
+) -> None:
+    from harnyx_commons.domain.miner_task import ReferenceAnswerRubric
+    from harnyx_commons.reference_selection import validate_reference_result
+
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="List A, B, and C.", fast=False),
+        reference_answer=ReferenceAnswer(
+            text="A, B, and C.",
+            rubric=ReferenceAnswerRubric(answer_components=("A", "B", "C"), scope="exact"),
+        ),
+    )
+    provider = FastSequenceLlmProvider(
+        [
+            _fast_response(
+                expected_components=expected_components,
+                excessive_components=excessive_components,
+                reasoning_text="Internal fast judge chain of thought that must stay private",
+            ),
+        ]
+    )
+    service = EvaluationScoringService(
+        llm_provider=provider,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    breakdown = await service.score_reference(task=task, response=Response(text="Partial candidate"))
+
+    assert len(provider.requests) == 1
+    assert provider.requests[0].use_case == "miner_task_fast_correctness_judge"
+    assert breakdown.comparison_score == 0.0
+    assert breakdown.total_score == 0.0
+    assert breakdown.scoring_version == F1_DEEP_SCORING_VERSION
+    assert breakdown.reasoning is None
+    assert breakdown.f1_score == pytest.approx(expected_f1)
+    assert breakdown.f1_score_evidence is not None
+    assert breakdown.fast_score_evidence is None
+    assert validate_reference_result(breakdown, reference_answer=task.reference_answer) == breakdown
+
+
+@pytest.mark.parametrize(
+    ("pair_orders", "expected_comparison"),
+    [
+        (("second", "first"), 0.0),
+        (("first", "first"), 0.5),
+        (("first", "second"), 1.0),
+    ],
+)
+async def test_score_reference_passes_f1_one_to_pairwise_for_loss_tie_and_win(
+    pair_orders: tuple[str, str],
+    expected_comparison: float,
+) -> None:
+    from harnyx_commons.domain.miner_task import ReferenceAnswerRubric
+    from harnyx_commons.reference_selection import validate_reference_result
+
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name X.", fast=False),
+        reference_answer=ReferenceAnswer(
+            text="X.",
+            note="Opaque dataset note",
+            rubric=ReferenceAnswerRubric(answer_components=("X",), scope="exact"),
+        ),
+    )
+    provider = FastSequenceLlmProvider(
+        [
+            _fast_response(
+                expected_components=[{"component_id": "c1", "status": "correct"}],
+                excessive_components=[],
+                reasoning_text="Fast reasoning should not appear in pair reasoning",
+            ),
+            _pairwise_response(preferred_position=pair_orders[0], reasoning_text="pair order 1", reasoning_tokens=5),
+            _pairwise_response(preferred_position=pair_orders[1], reasoning_text="pair order 2", reasoning_tokens=7),
+        ]
+    )
+    service = EvaluationScoringService(
+        llm_provider=provider,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    breakdown = await service.score_reference(task=task, response=Response(text="X with details."))
+
+    assert len(provider.requests) == 3
+    assert breakdown.comparison_score == expected_comparison
+    assert breakdown.total_score == expected_comparison
+    assert breakdown.f1_score == 1.0
+    assert breakdown.f1_score_evidence is not None
+    assert breakdown.fast_score_evidence is None
+    assert breakdown.scoring_version == F1_DEEP_SCORING_VERSION
+    assert breakdown.reasoning is not None
+    assert breakdown.reasoning.text == "pair order 1\n\n---\n\npair order 2"
+    assert breakdown.reasoning.reasoning_tokens == 12
+    for pair_req in provider.requests[1:]:
+        pair_payload = _pairwise_payload(pair_req)
+        for ans in pair_payload["answers"]:
+            assert "rubric" not in ans
+    assert validate_reference_result(breakdown, reference_answer=task.reference_answer) == breakdown
+
+
+@pytest.mark.parametrize("mode", ["scope_only", "legacy_header", "absent_rubric"])
+async def test_score_reference_handles_scope_only_legacy_header_and_absent_rubric(mode: str) -> None:
+    from harnyx_commons.domain.miner_task import ReferenceAnswerRubric
+    from harnyx_commons.miner_task_fast_scoring import format_author_reference_note
+    from harnyx_commons.reference_selection import validate_reference_result
+
+    if mode == "scope_only":
+        reference = ReferenceAnswer(
+            text="Tokyo",
+            note="Supplementary prose",
+            rubric=ReferenceAnswerRubric(scope="accept exact city name"),
+        )
+        expected_f1_components = [{"component_id": "city", "status": "correct"}]
+    elif mode == "legacy_header":
+        reference = ReferenceAnswer(
+            text="Tokyo",
+            note=format_author_reference_note(
+                answer_components=["Tokyo"],
+                scope="exact city",
+                supplementary_note="Legacy supplementary prose",
+            ),
+            rubric=None,
+        )
+        expected_f1_components = [{"component_id": "c1", "status": "correct"}]
+    else:
+        reference = ReferenceAnswer(text="Tokyo", note="Plain prose", rubric=None)
+        expected_f1_components = [{"component_id": "city", "status": "omitted"}]
+
+    task = MinerTask(task_id=uuid4(), query=Query(text="Capital?", fast=False), reference_answer=reference)
+    responses = [_fast_response(expected_components=expected_f1_components, excessive_components=[])]
+    if mode != "absent_rubric":
+        responses.extend(
+            [
+                _pairwise_response(preferred_position="first", reasoning_text=None, reasoning_tokens=None),
+                _pairwise_response(preferred_position="second", reasoning_text=None, reasoning_tokens=None),
+            ]
+        )
+    provider = FastSequenceLlmProvider(responses)
+    service = EvaluationScoringService(
+        llm_provider=provider,
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+
+    breakdown = await service.score_reference(task=task, response=Response(text="Candidate"))
+    f1_payload = _fast_payload(provider.requests[0])
+
+    if mode == "scope_only":
+        assert "author_rubric_components" not in f1_payload
+        assert f1_payload["author_scope"] == "accept exact city name"
+        assert len(provider.requests) == 3
+        assert breakdown.comparison_score == 1.0
+        assert breakdown.f1_score == 1.0
+    elif mode == "legacy_header":
+        assert f1_payload["author_rubric_components"] == [{"component_id": "c1", "requirement": "Tokyo"}]
+        assert f1_payload["author_scope"] == "exact city"
+        assert f1_payload["reference_note"] == "Legacy supplementary prose"
+        assert len(provider.requests) == 3
+        assert breakdown.comparison_score == 1.0
+        # Pairwise renderer strips legacy rubric header cleanly.
+        pair_payload = _pairwise_payload(provider.requests[1])
+        assert pair_payload["answers"][1]["note"] == "Legacy supplementary prose"
+    else:
+        assert "author_rubric_components" not in f1_payload
+        assert "author_scope" not in f1_payload
+        assert len(provider.requests) == 1
+        assert breakdown.comparison_score == 0.0
+        assert breakdown.f1_score == 0.0
+        assert breakdown.reasoning is None
+
+    assert validate_reference_result(breakdown, reference_answer=task.reference_answer) == breakdown
+
+
+async def test_score_reference_rejects_fast_task_and_propagates_judge_errors() -> None:
+    from harnyx_commons.endpoint_answer import EndpointAnswer
+    from harnyx_commons.reference_selection import ReferenceSelectionRequest
+
+    fast_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Fast query", fast=True),
+        reference_answer=ReferenceAnswer(text="Dataset"),
+    )
+    with pytest.raises(ValueError, match="deep"):
+        ReferenceSelectionRequest(
+            batch_id=uuid4(),
+            task=fast_task,
+            candidate=EndpointAnswer(
+                assignment_id=uuid4(),
+                expected_hotkey="miner",
+                callback_body_utf8="{}",
+                signature_hex="00",
+                signed_callback_path="/callback",
+                receipt_logs=(),
+            ),
+        )
+
+    service = EvaluationScoringService(
+        llm_provider=FastSequenceLlmProvider([]),
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    with pytest.raises(ValueError, match="deep"):
+        await service.score_reference(task=fast_task, response=Response(text="Candidate"))
+
+    class _FailingProvider:
+        async def invoke(self, _request: object) -> LlmResponse:
+            raise RuntimeError("judge backend down")
+
+    failing_service = EvaluationScoringService(
+        llm_provider=_FailingProvider(),  # type: ignore[arg-type]
+        config=EvaluationScoringConfig(provider="chutes", model="judge-model"),
+    )
+    deep_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Deep query", fast=False),
+        reference_answer=ReferenceAnswer(text="Dataset"),
+    )
+    with pytest.raises(RuntimeError, match="judge backend down"):
+        await failing_service.score_reference(task=deep_task, response=Response(text="Candidate"))
+
+
+def test_validate_reference_result_vs_stored_historical_invariants() -> None:
+    from harnyx_commons.domain.miner_task import (
+        FastScoreEvidence,
+        FastScoreExpectedComponent,
+        ReferenceAnswerRubric,
+        ScoreBreakdown,
+        ScorerReasoning,
+    )
+    from harnyx_commons.reference_selection import validate_reference_result, validate_stored_reference_result
+
+    historical_pair_only = ScoreBreakdown(comparison_score=0.5, total_score=0.5, scoring_version="v1")
+    assert validate_stored_reference_result(historical_pair_only) == historical_pair_only
+    with pytest.raises(ValueError, match="scoring_version"):
+        validate_reference_result(historical_pair_only)
+
+    evidence_one = FastScoreEvidence(
+        expected_components=(FastScoreExpectedComponent(component_id="c1", is_correct=True),),
+        excessive_components=(),
+        precision=1.0,
+        recall=1.0,
+    )
+    # fast_score_evidence is always rejected.
+    with_fast_evidence = ScoreBreakdown(
+        comparison_score=1.0,
+        total_score=1.0,
+        scoring_version=F1_DEEP_SCORING_VERSION,
+        fast_score_evidence=evidence_one,
+        f1_score=1.0,
+        f1_score_evidence=evidence_one,
+    )
+    with pytest.raises(ValueError):
+        validate_stored_reference_result(with_fast_evidence)
+    with pytest.raises(ValueError):
+        validate_reference_result(with_fast_evidence)
+
+    # Nonzero comparison with imperfect F1 is rejected on both new and stored validation.
+    imperfect_evidence = FastScoreEvidence(
+        expected_components=(
+            FastScoreExpectedComponent(component_id="c1", is_correct=True),
+            FastScoreExpectedComponent(component_id="c2", is_correct=False),
+        ),
+        excessive_components=(),
+        precision=1.0,
+        recall=0.5,
+    )
+    bad_nonzero = ScoreBreakdown(
+        comparison_score=0.5,
+        total_score=0.5,
+        scoring_version=F1_DEEP_SCORING_VERSION,
+        f1_score=0.666667,
+        f1_score_evidence=imperfect_evidence,
+    )
+    with pytest.raises(ValueError, match="comparison_score 0.0"):
+        validate_stored_reference_result(bad_nonzero)
+    with pytest.raises(ValueError, match="comparison_score 0.0"):
+        validate_reference_result(bad_nonzero)
+
+    # Truncated rubric slots rejected when reference_answer has 2 components.
+    two_slot_ref = ReferenceAnswer(
+        text="A, B",
+        rubric=ReferenceAnswerRubric(answer_components=("A", "B"), scope="exact"),
+    )
+    truncated = ScoreBreakdown(
+        comparison_score=1.0,
+        total_score=1.0,
+        scoring_version=F1_DEEP_SCORING_VERSION,
+        f1_score=1.0,
+        f1_score_evidence=evidence_one,
+    )
+    with pytest.raises(ValueError, match="exact ordered rubric IDs"):
+        validate_reference_result(truncated, reference_answer=two_slot_ref)
+
+    # F1 rejection must not include reasoning.
+    rejected_with_reasoning = ScoreBreakdown(
+        comparison_score=0.0,
+        total_score=0.0,
+        scoring_version=F1_DEEP_SCORING_VERSION,
+        reasoning=ScorerReasoning(text="should not be here"),
+        f1_score=0.666667,
+        f1_score_evidence=imperfect_evidence,
+    )
+    with pytest.raises(ValueError, match="reasoning"):
+        validate_reference_result(rejected_with_reasoning, reference_answer=two_slot_ref)
+
+
+def test_public_reference_judgment_redacts_free_form_f1_component_ids_to_positional_ids() -> None:
+    from harnyx_commons.domain.miner_task import (
+        FastScoreEvidence,
+        FastScoreExcessiveComponent,
+        FastScoreExpectedComponent,
+        ScoreBreakdown,
+    )
+    from harnyx_commons.reference_selection import public_reference_judgment
+
+    scope_sentinel = "PRIVATE-SCOPE-SENTINEL-TEXT"
+    raw = ScoreBreakdown(
+        comparison_score=0.0,
+        total_score=0.0,
+        scoring_version=F1_DEEP_SCORING_VERSION,
+        f1_score=0.5,
+        f1_score_evidence=FastScoreEvidence(
+            expected_components=(
+                FastScoreExpectedComponent(component_id=f"expected:{scope_sentinel}", is_correct=True),
+                FastScoreExpectedComponent(component_id="second_slot", is_correct=False),
+            ),
+            excessive_components=(
+                FastScoreExcessiveComponent(component_id=f"excessive:{scope_sentinel}"),
+            ),
+            precision=0.5,
+            recall=0.5,
+        ),
+    )
+
+    projected = public_reference_judgment(raw)
+    assert projected.f1_score == raw.f1_score
+    assert projected.f1_score_evidence is not None
+    assert projected.f1_score_evidence.precision == raw.f1_score_evidence.precision
+    assert projected.f1_score_evidence.recall == raw.f1_score_evidence.recall
+    assert [(c.component_id, c.is_correct) for c in projected.f1_score_evidence.expected_components] == [
+        ("c1", True),
+        ("c2", False),
+    ]
+    assert [c.component_id for c in projected.f1_score_evidence.excessive_components] == ["e1"]
+    assert scope_sentinel not in projected.model_dump_json()
+
+    # Historical pair-only result passes through unchanged.
+    historical = ScoreBreakdown(comparison_score=0.5, total_score=0.5, scoring_version="v1")
+    assert public_reference_judgment(historical) == historical
