@@ -976,3 +976,105 @@ def test_observations_preserve_validation_order_and_cannot_change_acceptance(bro
             _hydrate_miner_response_payload(payload, **kwargs)
         assert str(observed.value) == str(original.value)
     assert recorded == events
+
+
+def test_client_endpoint_hydration_rejects_forged_and_unused_citations_before_schema() -> None:
+    from harnyx_commons.application.miner_response_hydration import hydrate_client_endpoint_response_payload
+
+    query = Query(
+        text="q",
+        output_schema={"type": "object", "properties": {"v": {"type": "integer"}}, "required": ["v"]},
+    )
+    session_id = uuid4()
+    receipt_log = InMemoryReceiptLog()
+    # Both referenced and unused forged citations must fail as MinerResponsePayloadError, NOT MinerResponseSchemaError,
+    # even when the structured output violates the schema.
+    for payload in (
+        {
+            "output": {"v": "not-an-int"},
+            "citations": [{"receipt_id": "forged", "result_id": "missing"}],
+        },
+        {
+            "output": {"v": "not-an-int [[1]]"},
+            "citations": [{"receipt_id": "forged", "result_id": "missing"}],
+        },
+    ):
+        with pytest.raises(MinerResponsePayloadError, match="does not resolve") as exc_info:
+            hydrate_client_endpoint_response_payload(
+                payload,
+                query=query,
+                session_id=session_id,
+                receipt_log=receipt_log,
+            )
+        assert not isinstance(exc_info.value, MinerResponseSchemaError)
+
+
+def test_client_endpoint_hydration_classifies_schema_before_cleanup_and_cleanup_never_triggers_repair() -> None:
+    from harnyx_commons.application.miner_response_hydration import hydrate_client_endpoint_response_payload
+
+    query = Query(
+        text="q",
+        output_schema={
+            "type": "object",
+            "properties": {"summary": {"type": "string", "minLength": 5}},
+            "required": ["summary"],
+        },
+    )
+    session_id = uuid4()
+    receipt_log = InMemoryReceiptLog()
+    receipt_log.record(
+        ToolCall(
+            receipt_id="rcpt-1",
+            session_id=session_id,
+            uid=0,
+            tool="search_web",
+            issued_at=datetime.now(UTC),
+            outcome=ToolCallOutcome.OK,
+            details=ToolCallDetails(
+                request_hash="hash-1",
+                results=(
+                    SearchToolResult(
+                        index=0,
+                        result_id="res-1",
+                        url="https://example.com/a",
+                        note="A" * 120,
+                        title="Example",
+                    ),
+                ),
+                result_policy=ToolResultPolicy.REFERENCEABLE,
+            ),
+        )
+    )
+    # Valid citation + schema failure raises MinerResponseSchemaError.
+    with pytest.raises(MinerResponseSchemaError):
+        hydrate_client_endpoint_response_payload(
+            {
+                "output": {"summary": "hi"},
+                "citations": [{"receipt_id": "rcpt-1", "result_id": "res-1"}],
+            },
+            query=query,
+            session_id=session_id,
+            receipt_log=receipt_log,
+        )
+    # Schema passes before cleanup, cleanup strips invalid inline [[9]], and valid answer succeeds.
+    cleaned = hydrate_client_endpoint_response_payload(
+        {
+            "output": {"summary": "valid text [[1]] [[9]]"},
+            "citations": [{"receipt_id": "rcpt-1", "result_id": "res-1"}],
+        },
+        query=query,
+        session_id=session_id,
+        receipt_log=receipt_log,
+    )
+    assert cleaned.output == {"summary": "valid text [[1]] "}
+    assert len(cleaned.citations) == 1
+    # Plain-text answer containing ONLY an invalid inline marker becomes empty after cleanup ->
+    # MinerResponsePayloadError, NOT MinerResponseSchemaError.
+    with pytest.raises(MinerResponsePayloadError) as cleanup_err:
+        hydrate_client_endpoint_response_payload(
+            {"text": "[[9]]"},
+            query=Query(text="q"),
+            session_id=session_id,
+            receipt_log=receipt_log,
+        )
+    assert not isinstance(cleanup_err.value, MinerResponseSchemaError)

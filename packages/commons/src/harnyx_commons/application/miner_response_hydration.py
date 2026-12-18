@@ -192,6 +192,52 @@ def hydrate_miner_response_payload(
     return Response(output=raw_response.output, note=raw_response.note, citations=citations)
 
 
+def hydrate_client_endpoint_response_payload(
+    payload: object,
+    *,
+    query: Query,
+    session_id: UUID,
+    receipt_log: ReceiptLogPort,
+    observer: MinerResponseObserver | None = None,
+    remove_invalid_citation_refs: bool = True,
+) -> Response:
+    """Hydrate a customer black-box response: reject forged/unresolved citations before schema check."""
+    try:
+        raw_response = _RawMinerResponsePayload.model_validate(payload, strict=True)
+    except ValidationError:
+        _observe(observer, lambda target: target.basic(invalid=True))
+        raise
+    try:
+        _validate_answer_mode(raw_response, query, observer=observer)
+    except ValueError as exc:
+        raise MinerResponsePayloadError(str(exc)) from exc
+    hydrated_citations = _hydrate_citations(
+        tuple(raw_response.citations or ()),
+        session_id=session_id,
+        receipt_log=receipt_log,
+    )
+    if hydrated_citations.source_text_chars > MAX_TOTAL_CITATION_EVIDENCE_CHARS:
+        raise MinerResponsePayloadError("response citations exceed 120000 materialized source-text characters")
+    if any(citation is None for citation in hydrated_citations.citations):
+        raise MinerResponsePayloadError("callback citation does not resolve through this assignment")
+    _validate_answer_schema(raw_response, query, observer=observer)
+    citations = hydrated_citations.citations or None
+    _observe(
+        observer,
+        lambda target: target.citations(
+            (raw_response.text, raw_response.output, raw_response.note), hydrated_citations.citations
+        ),
+    )
+    if remove_invalid_citation_refs:
+        raw_response = _clean_answer_citation_refs(raw_response, query, hydrated_citations.citations)
+    validate_citation_references(
+        (raw_response.text, raw_response.output, raw_response.note), hydrated_citations.citations
+    )
+    if "text" in raw_response.model_fields_set:
+        return Response(text=raw_response.text, note=raw_response.note, citations=citations)
+    return Response(output=raw_response.output, note=raw_response.note, citations=citations)
+
+
 def validate_citation_references(values: Sequence[JsonValue], citations: Sequence[AnswerCitation | None]) -> None:
     for error in citation_reference_errors(values, citations):
         raise MinerResponsePayloadError(error)
@@ -263,7 +309,7 @@ def _clean_answer_citation_refs(
     return cleaned
 
 
-def _validate_answer_for_query(
+def _validate_answer_mode(
     response: _RawMinerResponsePayload, query: Query, *, observer: MinerResponseObserver | None = None
 ) -> None:
     try:
@@ -280,6 +326,11 @@ def _validate_answer_for_query(
         raise
     _observe(observer, lambda target: target.basic(invalid=False))
     _observe(observer, lambda target: target.answer((response.text, response.output, response.note)))
+
+
+def _validate_answer_schema(
+    response: _RawMinerResponsePayload, query: Query, *, observer: MinerResponseObserver | None = None
+) -> None:
     if query.output_schema is None:
         return
     try:
@@ -290,6 +341,13 @@ def _validate_answer_for_query(
             raise MinerResponseSchemaError(response.output, str(exc)) from exc
         raise
     _observe(observer, lambda target: target.schema(invalid=False))
+
+
+def _validate_answer_for_query(
+    response: _RawMinerResponsePayload, query: Query, *, observer: MinerResponseObserver | None = None
+) -> None:
+    _validate_answer_mode(response, query, observer=observer)
+    _validate_answer_schema(response, query, observer=observer)
 
 
 def _hydrate_citations(
@@ -405,6 +463,7 @@ __all__ = [
     "MaterializedCitationSelection",
     "MinerResponsePayloadError",
     "MinerResponseSchemaError",
+    "hydrate_client_endpoint_response_payload",
     "hydrate_miner_response_payload",
     "materialize_citation_slices",
 ]
