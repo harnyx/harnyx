@@ -67,10 +67,7 @@ FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
             "..., `ck`). When `author_scope` is present in the payload, ONLY `author_scope` defines "
             "authoritative scope, ordering, unit, format, and authorized variant constraints."
         ),
-        (
-            "- `miner_answer` is the required submitted answer. `miner_note` is optional supplementary "
-            "correctness content. It cannot replace a missing component in `miner_answer`."
-        ),
+        "- `miner_answer` is the required submitted answer.",
         (
             "- Ignore citation presence, inline citation markers/pointers (such as `[[1]]`, `[[2]]`, `[[n]]`), "
             "syntax, URLs, source lists, and evidentiary quality. Citations are deliberately not supplied and "
@@ -108,8 +105,7 @@ FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
             "   - `incorrect_attempted`: `miner_answer` attempted or stated a value for this component, and "
             "it is factually wrong, vague/mismatched, out of required order, or contradicts the reference.\n"
             "   - `omitted`: `miner_answer` did not address or explicitly abstained from this component "
-            "(pure omission lowers recall only, not precision). A statement in `miner_note` cannot make a "
-            "missing `miner_answer` component correct."
+            "(pure omission lowers recall only, not precision)."
         ),
         (
             "4. Identify in `excessive_components` ONLY distinct extra or unrequested wrong, contradictory, "
@@ -122,12 +118,7 @@ FAST_JUDGE_SYSTEM_PROMPT = "\n".join(
             "`excessive_components`. An `author_scope`-authorized variant is not excessive."
         ),
         (
-            "5. Incorrect, contradictory, or non-responsive claims in `miner_note` may be listed in "
-            "`excessive_components` unless already captured as `incorrect_attempted`. Do not count useful "
-            "qualifications or harmless supplementary context as excessive."
-        ),
-        (
-            "6. Use the same semantic `component_id` consistently. Component IDs must be nonblank, unique "
+            "5. Use the same semantic `component_id` consistently. Component IDs must be nonblank, unique "
             "within each list after trimming and case normalization, and disjoint between the expected and "
             "excessive lists."
         ),
@@ -547,13 +538,11 @@ def build_fast_judge_messages(
     expected_component_ids = tuple(
         f"c{index}" for index in range(1, len(rubric_components) + 1)
     )
-    miner_note = None if miner_response.note is None else miner_response.note.strip()
     payload: dict[str, object] = {
         "query": query.text,
         "reference_answer": reference_answer.text,
         "reference_note": reference_note,
         "miner_answer": miner_response.answer_text,
-        "miner_note": miner_note,
     }
     if rubric_components:
         payload["author_rubric_components"] = [

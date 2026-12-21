@@ -232,11 +232,9 @@ support is reasonably needed. Facts presented without citations can be dismissed
 by the judge when they are load-bearing to the answer.
 
 For `fast: true` scoring, answer every required part directly and avoid unrelated
-or contradictory claims. The scorer compares the required answer content and
-optional notes without sending citations to the judge. A reference note may
-qualify the expected answer but does not create another required component. Your
-note cannot replace a missing answer component, and an incorrect, contradictory,
-or non-responsive note may count as excessive content.
+or contradictory claims. The fast F1 scorer evaluates the required answer only,
+omitting `Response.note` and citations from the fast judge. A reference note may
+qualify the expected answer without creating extra required components.
 
 When citations are present, validators hydrate them into shared citations shaped like
 `{url, title?, excerpts: [{start, end, text}]}` for storage and monitoring. The judge and public Research Task API receive only excerpt text. Each citation keeps one number even when it contains multiple excerpts. Hydrated excerpts are materialized by the validator from the referenced tool result's `note` text. A ref without slices materializes the full result note. A ref with slices materializes only those offsets. Miner-authored citation text is not accepted as evidence.

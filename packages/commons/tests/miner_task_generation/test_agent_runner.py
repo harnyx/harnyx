@@ -11,8 +11,9 @@ import pytest
 from google.auth import exceptions as google_auth_errors
 from public.packages.commons.tests.miner_task_generation.candidate_fixtures import draft
 
-from harnyx_commons.domain.miner_task import ReferenceAnswer
+from harnyx_commons.domain.miner_task import Query, ReferenceAnswer, ReferenceAnswerRubric, Response
 from harnyx_commons.llm.schema import LlmChoice, LlmChoiceMessage, LlmMessageContentPart, LlmResponse, LlmUsage
+from harnyx_commons.miner_task_fast_scoring import FAST_JUDGE_SYSTEM_PROMPT, build_fast_judge_messages
 from harnyx_commons.miner_task_generation.agent_runner import (
     JUDGE_MODEL,
     CallCapture,
@@ -20,7 +21,7 @@ from harnyx_commons.miner_task_generation.agent_runner import (
     retry_after,
     retry_request,
 )
-from harnyx_commons.miner_task_generation.contracts import CandidateSession, TerminalReference
+from harnyx_commons.miner_task_generation.contracts import AgentResult, CandidateSession, TerminalReference
 
 pytestmark = pytest.mark.anyio("asyncio")
 
@@ -64,16 +65,93 @@ async def test_report_grader_receives_frozen_key_and_full_report_with_separate_u
     )
     assert grade.model_dump(mode="json") == assessment and len(requests) == 1
     request = requests[0]
+    system_prompt = request.messages[0].content[0].text
     payload = json.loads(request.messages[1].content[0].text.removeprefix("Payload:\n"))
+    assert "rendered_report_note" in system_prompt
+    assert "miner_note" not in system_prompt and "miner_answer" not in system_prompt
+    assert payload["query"] == "Which item is recorded?"
     assert payload["reference_answer"] == "item"
     assert payload["author_rubric_components"] == [{"component_id": "c1", "requirement": "item"}]
     assert payload["author_scope"] == "named edition"
-    assert payload["reference_note"] is None
-    assert payload["miner_answer"] == rendered.text and payload["miner_note"] == rendered.note
+    assert payload["rendered_answer"] == rendered.text
+    assert payload["rendered_report_note"] == rendered.note
+    if structured:
+        assert payload["rendered_report_note"] == report
+    else:
+        assert payload["rendered_report_note"] is None
+    assert "miner_note" not in payload and "miner_answer" not in payload
     assert request.model == JUDGE_MODEL and request.provider == "openrouter" and request.max_output_tokens is None
     assert session.attempted_calls == 1
     assert session.stage_summaries[0].stage == "reference_consistency"
     assert session.stage_summaries[0].available_cost_usd > 0
+
+
+async def test_structured_reference_consistency_distinguishes_alpha_and_contradictory_beta_reports():
+    """Structured report grading must send the author report note so contradictory reports cannot match."""
+    structured_draft = draft(structured=True)
+    alpha_report = "Alpha report: the primary ledger confirms item [[1]]."
+    beta_report = "Beta report: the primary ledger actually records a contradictory substitute [[1]]."
+    judge = AssessmentSequence([VALID_ASSESSMENT, VALID_ASSESSMENT])
+    runner = GenerationAgentRunner(solve=AsyncMock(), judge=judge)
+
+    await runner.assess_reference(
+        structured_draft,
+        TerminalReference(reference_answer=ReferenceAnswer(text='{"item":"item"}', note=alpha_report)),
+        capture().session,
+        monotonic() + 5,
+    )
+    await runner.assess_reference(
+        structured_draft,
+        TerminalReference(reference_answer=ReferenceAnswer(text='{"item":"item"}', note=beta_report)),
+        capture().session,
+        monotonic() + 5,
+    )
+
+    assert len(judge.requests) == 2
+    alpha_user_text = judge.requests[0].messages[1].content[0].text
+    beta_user_text = judge.requests[1].messages[1].content[0].text
+    assert alpha_user_text != beta_user_text
+    alpha_payload = json.loads(alpha_user_text.removeprefix("Payload:\n"))
+    beta_payload = json.loads(beta_user_text.removeprefix("Payload:\n"))
+    assert alpha_payload["rendered_answer"] == '{"item":"item"}'
+    assert beta_payload["rendered_answer"] == '{"item":"item"}'
+    assert alpha_payload["rendered_report_note"] == alpha_report
+    assert beta_payload["rendered_report_note"] == beta_report
+    assert "miner_note" not in alpha_payload and "miner_note" not in beta_payload
+
+
+async def test_solver_assessment_uses_fast_judge_messages_without_miner_note():
+    """Difficulty grading keeps the shared fast-judge contract without miner_note."""
+    tested_draft = draft()
+    judge = AssessmentSequence([VALID_ASSESSMENT])
+    session = capture().session
+
+    grade = await GenerationAgentRunner(solve=AsyncMock(), judge=judge).assess(
+        tested_draft, AgentResult(answer="solver result"), session, monotonic() + 5
+    )
+
+    assert grade.expected_components[0].is_correct
+    assert len(judge.requests) == 1
+    request = judge.requests[0]
+    expected_messages = build_fast_judge_messages(
+        query=Query(text=tested_draft.question),
+        reference_answer=ReferenceAnswer(
+            text=tested_draft.answer,
+            rubric=ReferenceAnswerRubric(
+                answer_components=tuple(tested_draft.answer_components),
+                scope=tested_draft.scope,
+            ),
+        ),
+        miner_response=Response(text="solver result"),
+    )
+    assert request.use_case == "miner_task_generation.assessment"
+    assert request.messages[0].content[0].text.startswith(FAST_JUDGE_SYSTEM_PROMPT)
+    assert "judge essential factual content independently of serialization" in request.messages[0].content[0].text
+    assert request.messages[1].content[0].text == expected_messages.user_prompt
+    payload = json.loads(request.messages[1].content[0].text.removeprefix("Payload:\n"))
+    assert payload["miner_answer"] == "solver result"
+    assert "miner_note" not in payload and "rendered_report_note" not in payload
+    assert session.stage_summaries[0].stage == "assessment"
 
 
 @pytest.mark.parametrize("error_type", [google_auth_errors.DefaultCredentialsError, google_auth_errors.RefreshError])

@@ -1592,8 +1592,8 @@ async def test_fast_scoring_uses_one_citation_free_component_judgment() -> None:
         "reference_answer": "Alpha, beta, gamma, delta.",
         "reference_note": "The order is not significant.",
         "miner_answer": "Alpha, beta, epsilon.",
-        "miner_note": "Gamma may also apply.",
     }
+    assert "miner_note" not in payload
     assert "citation" not in json.dumps(payload).lower()
     assert score.comparison_score == pytest.approx(round(4 / 7, 6))
     assert score.total_score == pytest.approx(round(4 / 7, 6))
@@ -1653,8 +1653,8 @@ async def test_pairwise_scoring_omits_fast_score_evidence() -> None:
     assert "fast_score_evidence" not in score.score_breakdown.model_dump(mode="json")
 
 
-async def test_fast_scoring_preserves_structured_answer_contract_and_note_rules() -> None:
-    """Future failure: structured fast answers and public notes must retain their exact roles."""
+async def test_fast_scoring_preserves_structured_answer_contract_and_omits_miner_note() -> None:
+    """Future failure: structured fast answers must keep output_contract and reference_note without miner_note."""
     task = MinerTask(
         task_id=uuid4(),
         query=Query(
@@ -1691,10 +1691,11 @@ async def test_fast_scoring_preserves_structured_answer_contract_and_note_rules(
     payload = _fast_payload(request)
     assert payload["output_contract"] == task.query.output_schema
     assert payload["miner_answer"] == '{"capital":"Paris"}'
+    assert "miner_note" not in payload
     system_prompt = request.messages[0].content[0].text
     assert "Use `reference_note` only to qualify" in system_prompt
-    assert "`miner_note` is optional supplementary correctness content" in system_prompt
-    assert "cannot replace a missing component" in system_prompt
+    assert "miner_note" not in system_prompt
+    assert "cannot replace a missing component" not in system_prompt
     assert request.messages[1].content[0].text.startswith("Payload:\n{")
     assert score.total_score == pytest.approx(1.0)
 
