@@ -22,6 +22,10 @@ from harnyx_sandbox.sandbox.worker_protocol import (
 )
 
 
+class StreamReplyDeliveryTimeoutError(TimeoutError):
+    """The worker stopped reading its private connection before terminal stream delivery completed."""
+
+
 async def finish_cleanup(task: asyncio.Task[None]) -> None:
     """Join owned cleanup even if its caller is cancelled repeatedly."""
     cancellation: asyncio.CancelledError | None = None
@@ -206,8 +210,11 @@ class SupervisorToolStream:
             terminal = LlmChatErrorFrame(detail=str(exc) or type(exc).__name__)
             # After expiry, only an immediately writable connection can carry the error.
             # A blocked connection must fail instead of extending the call's deadline.
-            async with asyncio.timeout_at(deadline):
-                await self._reply(StreamReply(call_id=self.call.call_id, kind="frame", frame=terminal))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._reply(StreamReply(call_id=self.call.call_id, kind="frame", frame=terminal))
+            except TimeoutError as exc:
+                raise StreamReplyDeliveryTimeoutError("stream terminal reply delivery timed out") from exc
         finally:
             self._terminal = True
             if upstream is not None:

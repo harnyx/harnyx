@@ -1482,3 +1482,296 @@ def test_real_docker_manager_stop_gate_volume_failure_retains_uncertainty_and_re
     storage.close()
     assert "release" in helper_actions
     assert ("rm", "-f", "harnyx-artifact-storage-helper") in helper_docker_commands
+
+
+def test_unlinked_active_slot_waits_for_async_loop_detach_before_reclaiming(tmp_path, monkeypatch):
+    from harnyx_validator.infrastructure import artifact_storage_helper as helper_module
+
+    pool = DiskPool(tmp_path)
+    slot = Slot(index=0, consumer="consumer-oom", device=1, inode=2, phase="active")
+    pool._save(slot)
+    (tmp_path / "slot-0.node").touch()
+    checks = iter(([4], [4], []))
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(pool, "_matching_loops", lambda _slot: next(checks))
+
+    pool.reclaim(slot)
+
+    assert pool.slots() == []
+    assert not (tmp_path / "slot-0.node").exists()
+
+
+@pytest.mark.parametrize("persists", [False, True])
+def test_unlinked_active_slot_polls_through_linux_enxio_loop_rundown(tmp_path, monkeypatch, persists):
+    """Linux 6.11+ returns ENXIO from lo_open during Lo_rundown; keep polling instead of aborting or misclassifying."""
+    import errno
+
+    from harnyx_validator.infrastructure import artifact_storage_helper as helper_module
+
+    pool = DiskPool(tmp_path)
+    slot = Slot(index=0, consumer="consumer-oom", device=1, inode=2, phase="active")
+    pool._save(slot)
+    (tmp_path / "slot-0.node").touch()
+    sys_block = tmp_path / "sys-block"
+    sys_block.mkdir()
+    (sys_block / "loop4").mkdir()
+
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(pool, "_node", lambda path, _number: path.touch())
+
+    real_path = helper_module.Path
+
+    def patched_path(value, *args):
+        if str(value) == "/sys/block" and not args:
+            return sys_block
+        return real_path(value, *args)
+
+    monkeypatch.setattr(helper_module, "Path", patched_path)
+
+    open_calls = 0
+    real_open = os.open
+
+    def fake_open(path, flags, *args, **kwargs):
+        nonlocal open_calls
+        if Path(path).name == "inspect.node" and flags == os.O_RDONLY:
+            open_calls += 1
+            if persists or open_calls <= 2:
+                raise OSError(errno.ENXIO, "loop in rundown")
+            return real_open(path, flags, *args, **kwargs)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(helper_module.os, "open", fake_open)
+    monkeypatch.setattr(
+        helper_module.fcntl,
+        "ioctl",
+        Mock(side_effect=OSError(errno.ENXIO, "loop unbound")),
+    )
+
+    if persists:
+        with pytest.raises(RuntimeError, match="still attached"):
+            pool.reclaim(slot)
+        assert open_calls >= 2
+        assert len(pool.slots()) == 1
+    else:
+        pool.reclaim(slot)
+        assert open_calls == 3
+        assert pool.slots() == []
+        assert not (tmp_path / "slot-0.node").exists()
+
+
+def test_exhausted_prepare_reclaims_one_unreferenced_slot_after_transient_stop_failure(monkeypatch):
+    from harnyx_validator.infrastructure.artifact_storage_helper import ArtifactStorageExhaustedError
+
+    storage = manager()
+    storage._ready = True
+    storage._mountpoint = "/backing"
+    active_slots: list[Slot] = [Slot(index=index, consumer=f"consumer-{index}") for index in range(15)]
+    for index in range(15):
+        storage._deployments[f"cid-{index}"] = f"consumer-{index}"
+    transient_detach_lag = True
+    reclaim_attempts: list[int] = []
+
+    def fake_request(req: Request, **_kwargs: object) -> Reply:
+        nonlocal transient_detach_lag
+        if req.action == "list":
+            return Reply(slots=list(active_slots))
+        if req.action == "reclaim":
+            assert req.index is not None
+            reclaim_attempts.append(req.index)
+            if req.index == 0 and transient_detach_lag:
+                transient_detach_lag = False
+                raise RuntimeError("artifact storage reclaim: slot 0: missing backing file still attached; retained")
+            active_slots[:] = [slot for slot in active_slots if slot.index != req.index]
+            return Reply()
+        if req.action == "prepare":
+            occupied = {slot.index for slot in active_slots}
+            available = next((index for index in range(15) if index not in occupied), None)
+            if available is None:
+                raise ArtifactStorageExhaustedError(
+                    "artifact storage prepare: artifact storage exhausted: all 15 slots are occupied"
+                )
+            assert req.consumer is not None
+            allocated = Slot(index=available, consumer=req.consumer)
+            active_slots.append(allocated)
+            return Reply(slots=[allocated])
+        return Reply()
+
+    monkeypatch.setattr(storage, "_request", fake_request)
+    monkeypatch.setattr(storage, "_container", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(storage, "_volume", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(storage, "_run", lambda *_args, **_kwargs: "")
+    storage._docker_manager.stop.return_value = True
+
+    # Two containers stop: slot 0 hits transient detach lag; slot 1 is also unreferenced later.
+    assert storage.stop(SandboxDeployment(client=Mock(), identifier="cid-0")) is True
+    assert len(active_slots) == 15
+    assert reclaim_attempts == [0]
+
+    # Next prepare hits typed ArtifactStorageExhaustedError, reclaims slot 0 once, and succeeds.
+    prepared = storage._prepare("consumer-15")
+
+    assert prepared == Slot(index=0, consumer="consumer-15")
+    assert reclaim_attempts == [0, 0]
+    assert len(active_slots) == 15
+
+
+def test_exhausted_prepare_sweep_is_bounded_and_rotates_past_stuck_slots(monkeypatch):
+    from harnyx_validator.infrastructure import artifact_storage as storage_module
+    from harnyx_validator.infrastructure.artifact_storage_helper import ArtifactStorageExhaustedError
+
+    storage = manager()
+    storage._ready = True
+    storage._mountpoint = "/backing"
+    active_slots: list[Slot] = [Slot(index=index, consumer=f"dead-{index}") for index in range(15)]
+    stuck_slots = {0, 1, 2}
+    attempted: list[int] = []
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_request(req: Request, **_kwargs: object) -> Reply:
+        if req.action == "list":
+            return Reply(slots=list(active_slots))
+        if req.action == "reclaim":
+            assert req.index is not None
+            attempted.append(req.index)
+            if req.index in stuck_slots:
+                now[0] += 5.0
+                raise RuntimeError(f"slot {req.index}: still attached; retained")
+            active_slots[:] = [slot for slot in active_slots if slot.index != req.index]
+            return Reply()
+        if req.action == "prepare":
+            occupied = {slot.index for slot in active_slots}
+            available = next((index for index in range(15) if index not in occupied), None)
+            if available is None:
+                raise ArtifactStorageExhaustedError("artifact storage prepare: exhausted")
+            assert req.consumer is not None
+            allocated = Slot(index=available, consumer=req.consumer)
+            active_slots.append(allocated)
+            return Reply(slots=[allocated])
+        return Reply()
+
+    monkeypatch.setattr(storage_module, "_EXHAUSTED_RECLAIM_BUDGET_SECONDS", 10.0)
+    monkeypatch.setattr(storage_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(storage, "_request", fake_request)
+    monkeypatch.setattr(storage, "_container", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(storage, "_volume", lambda _name, **_kwargs: None)
+    monkeypatch.setattr(storage, "_run", lambda *_args, **_kwargs: "")
+
+    # Sweep 1 stops after 10s budget (2 x 5s stuck slots: 0, 1) and advances cursor to 2.
+    with pytest.raises(ArtifactStorageExhaustedError):
+        storage._prepare("consumer-15")
+    assert attempted == [0, 1]
+
+    # Sweep 2 starts at slot 2 (stuck, 5s) and immediately reaches and reclaims slot 3 without starvation.
+    prepared = storage._prepare("consumer-15")
+    assert attempted == [0, 1, 2, 3]
+    assert prepared == Slot(index=3, consumer="consumer-15")
+
+
+def test_exhausted_prepare_enforces_remaining_deadline_into_docker_and_helper(tmp_path, monkeypatch):
+    import time
+
+    from harnyx_validator.infrastructure import artifact_storage as storage_module
+    from harnyx_validator.infrastructure import artifact_storage_helper as helper_module
+    from harnyx_validator.infrastructure.artifact_storage_helper import ArtifactStorageExhaustedError
+
+    storage = manager()
+    storage._ready = True
+    storage._mountpoint = "/backing"
+    now = [100.0]
+    seen_timeouts: list[tuple[str, float | None]] = []
+    seen_reclaim_requests: list[Request] = []
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_run(*args: str, data: str | None = None, timeout: float | None = None) -> str:
+        seen_timeouts.append((args[0], timeout))
+        if args[0] == "exec":
+            assert data is not None
+            req = Request.model_validate_json(data)
+            if req.action == "prepare":
+                return Reply(error="exhausted", error_code="exhausted").model_dump_json()
+            if req.action == "list":
+                now[0] += 3.0
+                return Reply(slots=[Slot(index=0, consumer="dead-0")]).model_dump_json()
+            if req.action == "reclaim":
+                seen_reclaim_requests.append(req)
+                return Reply(error="still attached").model_dump_json()
+        if args[0] in ("container", "volume"):
+            now[0] += 1.0
+            return ""
+        raise AssertionError(f"unexpected docker args: {args}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage_module, "_EXHAUSTED_RECLAIM_BUDGET_SECONDS", 15.0)
+        patch.setattr(storage_module.time, "monotonic", fake_monotonic)
+        patch.setattr(storage, "_run", fake_run)
+
+        with pytest.raises(ArtifactStorageExhaustedError):
+            storage._prepare("consumer-15")
+
+    # Every sweep call receives the shrinking remaining deadline (never 145s).
+    sweep_timeouts = [timeout for _cmd, timeout in seen_timeouts[1:]]
+    assert sweep_timeouts == [15.0, 12.0, 11.0, 10.0, 9.0]
+    assert len(seen_reclaim_requests) == 1
+    assert seen_reclaim_requests[0].timeout_seconds == 9.0
+
+    # Helper DiskPool.dispatch enforces Request.timeout_seconds instead of sleeping full 5s.
+    pool = DiskPool(tmp_path)
+    pool.claimed = True
+    pool._save(Slot(index=0, consumer="dead-0", device=1, inode=2, phase="active"))
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(helper_module, "_LOOP_DETACH_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(pool, "_matching_loops", lambda _slot: [4])
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="still attached"):
+        pool.dispatch(Request(action="reclaim", index=0, timeout_seconds=0.03))
+    assert time.monotonic() - started < 1.0
+
+
+def test_helper_reclaim_passes_remaining_budget_to_losetup(tmp_path, monkeypatch):
+    from harnyx_validator.infrastructure import artifact_storage_helper as helper_module
+
+    pool = DiskPool(tmp_path)
+    pool.claimed = True
+    image = tmp_path / "slot-0.img"
+    image.write_bytes(b"data")
+    info = image.stat()
+    slot = Slot(index=0, consumer="dead-0", device=info.st_dev, inode=info.st_ino, phase="attached")
+    pool._save(slot)
+    losetup_timeouts: list[float] = []
+    loop_checks = iter(([4], []))
+
+    def fake_run(*args: str, timeout: float = 120.0) -> None:
+        if args and args[0] == "losetup":
+            losetup_timeouts.append(timeout)
+
+    monkeypatch.setattr(helper_module, "_run", fake_run)
+    monkeypatch.setattr(pool, "_node", lambda path, _number: path.touch())
+    monkeypatch.setattr(pool, "_mapping", lambda _node: (info.st_dev, info.st_ino))
+    monkeypatch.setattr(pool, "_matching_loops", lambda _slot: next(loop_checks))
+
+    pool.dispatch(Request(action="reclaim", index=0, timeout_seconds=1.25))
+
+    assert len(losetup_timeouts) == 1
+    assert 0.0 < losetup_timeouts[0] <= 1.25
+    assert pool.slots() == []
+
+
+def test_request_maps_exhausted_reply_error_code_to_typed_exception(monkeypatch):
+    from harnyx_validator.infrastructure.artifact_storage_helper import ArtifactStorageExhaustedError
+
+    storage = manager()
+    reply = Reply(
+        error="ArtifactStorageExhaustedError: artifact storage exhausted: all 15 slots are occupied",
+        error_code="exhausted",
+    )
+    monkeypatch.setattr(storage, "_run", lambda *_args, **_kwargs: reply.model_dump_json())
+
+    with pytest.raises(ArtifactStorageExhaustedError, match="all 15 slots"):
+        storage._request(Request(action="prepare", consumer="consumer-15"))

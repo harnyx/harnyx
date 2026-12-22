@@ -50,7 +50,7 @@ from harnyx_sandbox.sandbox.compiler import (
 )
 from harnyx_sandbox.sandbox.memory import EvaluationMemoryState
 from harnyx_sandbox.sandbox.query_slots import QuerySlots
-from harnyx_sandbox.sandbox.tool_stream import SupervisorToolStream
+from harnyx_sandbox.sandbox.tool_stream import StreamReplyDeliveryTimeoutError, SupervisorToolStream
 from harnyx_sandbox.sandbox.worker_protocol import (
     MAX_FRAME_BYTES,
     MAX_PENDING_WORKER_TOOL_CALLS,
@@ -65,7 +65,9 @@ from harnyx_sandbox.sandbox.worker_protocol import (
     WorkerError,
     WorkerMessageViolationError,
     WorkerResultProtocolError,
+    WorkerTransportError,
     decode_worker_message,
+    decode_worker_ready,
     read_frame,
     read_image_payload,
     send,
@@ -291,6 +293,30 @@ async def _settle_completed_query_calls(calls: set[asyncio.Task[None]]) -> None:
 
 class SandboxCleanupUnconfirmedError(RuntimeError):
     """The host must retire a container whose process cleanup could not finish."""
+
+
+class _WorkerChannelClosedError(RuntimeError):
+    """Per-query worker socketpair disconnected after fork."""
+
+    def __init__(self, cause_name: str, child: _Child, *, setup_complete: bool) -> None:
+        super().__init__(cause_name)
+        self.cause_name = cause_name
+        self.child = child
+        self.setup_complete = setup_complete
+
+
+class _StreamReplyChannelError(RuntimeError):
+    """Writing a stream reply to the worker socketpair failed."""
+
+
+class _HostStreamFailureError(RuntimeError):
+    """Host/supervisor-side stream failure kept distinct from query deadlines and miner errors."""
+
+    def __init__(self, cause: BaseException) -> None:
+        cause_name = type(cause).__name__
+        super().__init__(str(cause) or cause_name)
+        self.cause = cause
+        self.cause_name = cause_name
 
 
 class _Compiler:
@@ -868,6 +894,55 @@ class SandboxHarness:
                         "exception": "MemoryError",
                     },
                 ) from exc
+            if isinstance(exc, _HostStreamFailureError):
+                logger.warning(
+                    "entrypoint failed due to supervisor stream error",
+                    extra={
+                        "entrypoint": entrypoint_name,
+                        "session_id": read_session_id_header(headers or {}),
+                        "exception": exc.cause_name,
+                    },
+                )
+                raise HTTPException(
+                    500, detail={"error": "entrypoint worker failed", "exception": exc.cause_name}
+                ) from exc.cause
+            if isinstance(exc, _WorkerChannelClosedError):
+                exit_status = (
+                    exc.child.exited.result()
+                    if exc.child.exited.done() and not exc.child.exited.cancelled()
+                    else None
+                )
+                if self._is_isolated_worker_failure(compiler, exc):
+                    logger.warning(
+                        "entrypoint worker terminated unexpectedly on healthy sandbox",
+                        extra={
+                            "entrypoint": entrypoint_name,
+                            "session_id": read_session_id_header(headers or {}),
+                            "exception": exc.cause_name,
+                            "exit_status": exit_status,
+                        },
+                    )
+                    raise HTTPException(
+                        500,
+                        detail={
+                            "code": "UnhandledException",
+                            "error": f"entrypoint worker terminated unexpectedly: {exc.cause_name}",
+                            "exception": exc.cause_name,
+                        },
+                    ) from exc
+                logger.warning(
+                    "entrypoint worker failed before miner isolation boundary",
+                    extra={
+                        "entrypoint": entrypoint_name,
+                        "session_id": read_session_id_header(headers or {}),
+                        "exception": exc.cause_name,
+                        "setup_complete": exc.setup_complete,
+                        "exit_status": exit_status,
+                    },
+                )
+                raise HTTPException(
+                    500, detail={"error": "entrypoint worker failed", "exception": exc.cause_name}
+                ) from exc
             raise HTTPException(
                 500, detail={"error": "entrypoint worker failed", "exception": type(exc).__name__}
             ) from exc
@@ -918,11 +993,16 @@ class SandboxHarness:
             writer = None
             outputs: list[asyncio.Task[None]] = []
             calls: set[asyncio.Task[None]] = set()
+            stream_tasks: set[asyncio.Task[None]] = set()
             streams: dict[int, SupervisorToolStream] = {}
             proxy = None
             active = True
             result_received = False
             workspace: str | None = None
+            host_stream_failure: BaseException | None = None
+            query_result: QueryResult | None = None
+            channel_disconnect: _WorkerChannelClosedError | None = None
+            protocol_violation: WorkerMessageViolationError | None = None
             try:
                 workspace = self._prepare_workspace(admission)
                 for pipe, stream in ((stdout, "stdout"), (stderr, "stderr")):
@@ -932,7 +1012,7 @@ class SandboxHarness:
                     resources.callback(reader.close)
                     outputs.append(asyncio.create_task(reader.wait()))
                 proxy = self._tool_factory(config, headers) if self._tool_factory else None
-                await compiler.fork(
+                worker_child = await compiler.fork(
                     admission.reservation_id,
                     (child.fileno(), stdout.write_fd, stderr.write_fd)
                     + ((slot_fd,) if slot_fd is not None else ()),
@@ -943,115 +1023,110 @@ class SandboxHarness:
                 stderr.close_write()
                 parent.setblocking(False)
                 reader, writer = await asyncio.open_connection(sock=parent)
-                await send(writer, request)
-                last_call_id = -1
-                image_call: asyncio.Task[None] | None = None
-                write_lock = asyncio.Lock()
+                setup_complete = False
+                try:
+                    await _await_worker_ready(reader)
+                    setup_complete = True
+                    await send(writer, request)
+                    last_call_id = -1
+                    image_call: asyncio.Task[None] | None = None
+                    write_lock = asyncio.Lock()
 
-                async def execute(call: ToolCall | ImageUpload, image_data: bytes | None = None) -> None:
-                    try:
-                        result = await _invoke_worker_tool(proxy, call, image_data)
-                        reply = ToolReply(call_id=call.call_id, result=result)
-                    except Exception as exc:
-                        reply = ToolReply(call_id=call.call_id, error=str(exc))
-                    if active:
-                        async with write_lock:
-                            with contextlib.suppress(ConnectionError, WorkerResultProtocolError):
-                                await send(writer, reply)
-
-                async def reply_stream(reply: StreamReply) -> None:
-                    if active:
-                        async with write_lock:
-                            await send(writer, reply)
-
-                def cancel_streams() -> None:
-                    for stream in streams.values():
-                        if stream.task is not None and not stream.task.done() and not stream.task.cancelling():
-                            stream.task.cancel()
-
-                while True:
-                    try:
-                        frame = await read_frame(reader)
+                    async def execute(call: ToolCall | ImageUpload, image_data: bytes | None = None) -> None:
                         try:
-                            message = await asyncio.to_thread(decode_worker_message, frame)
-                        except (ValueError, WorkerMessageViolationError) as exc:
-                            raise WorkerMessageViolationError("invalid worker message") from exc
-                        if isinstance(message, QueryResult):
-                            if message.error is not None and message.error.code not in {
-                                "PreloadFailed",
-                                "MissingEntrypoint",
-                                "UnhandledException",
-                            }:
-                                raise WorkerMessageViolationError("worker cannot report infrastructure failures")
+                            result = await _invoke_worker_tool(proxy, call, image_data)
+                            reply = ToolReply(call_id=call.call_id, result=result)
+                        except Exception as exc:
+                            reply = ToolReply(call_id=call.call_id, error=str(exc))
+                        async with write_lock:
+                            if active and not writer.is_closing():
+                                with contextlib.suppress(ConnectionError, WorkerResultProtocolError):
+                                    await send(writer, reply)
+
+                    async def reply_stream(reply: StreamReply) -> None:
+                        async with write_lock:
+                            if not active:
+                                return
+                            if writer.is_closing():
+                                raise _StreamReplyChannelError("worker connection is closing")
+                            try:
+                                await send(writer, reply)
+                            except ConnectionError as exc:
+                                raise _StreamReplyChannelError(type(exc).__name__) from exc
+
+                    while True:
+                        try:
+                            frame = await read_frame(reader)
+                            try:
+                                message = await asyncio.to_thread(decode_worker_message, frame)
+                            except (ValueError, WorkerMessageViolationError) as exc:
+                                raise WorkerMessageViolationError("invalid worker message") from exc
+                            if isinstance(message, QueryResult):
+                                _validate_worker_result(message)
+                                completion.seal()
+                                result_received = True
+                                if execution_deadline is not None:
+                                    execution_deadline.reschedule(None)
+                                active = False
+                                _cancel_streams(streams)
+                                await _settle_completed_query_calls(calls)
+                                query_result = message
+                                break
+                            if isinstance(message, ToolStreamRead | ToolStreamClose):
+                                _apply_stream_control(streams, message)
+                                continue
+                            if message.call_id <= last_call_id:
+                                raise WorkerMessageViolationError("worker tool call IDs must increase")
+                            last_call_id = message.call_id
+                            image_data = await _read_call_image(reader, message, image_call)
+                        except WorkerMessageViolationError as exc:
                             completion.seal()
-                            result_received = True
                             if execution_deadline is not None:
                                 execution_deadline.reschedule(None)
                             active = False
-                            cancel_streams()
-                            await _settle_completed_query_calls(calls)
-                            result = self._unwrap_result(message)
-                            result_received = True
-                            if execution_deadline is not None:
-                                execution_deadline.reschedule(None)
-                            return result
-                        if isinstance(message, ToolStreamRead | ToolStreamClose):
-                            stream = streams.get(message.call_id)
-                            if stream is None:
-                                raise WorkerMessageViolationError("control for unknown stream")
-                            if isinstance(message, ToolStreamRead):
-                                stream.read()
-                            else:
-                                stream.close()
-                            continue
-                        if message.call_id <= last_call_id:
-                            raise WorkerMessageViolationError("worker tool call IDs must increase")
-                        last_call_id = message.call_id
-                        image_data = await _read_call_image(reader, message, image_call)
-                    except WorkerMessageViolationError as exc:
-                        completion.seal()
-                        if execution_deadline is not None:
-                            execution_deadline.reschedule(None)
-                        active = False
-                        cancel_streams()
-                        return self._unwrap_result(
-                            QueryResult(
-                                error=WorkerError(
-                                    code="UnhandledException",
-                                    exception="WorkerMessageViolationError",
-                                    message=str(exc),
-                                )
-                            )
-                        )
-                    # Controls are serviced at capacity; excess ordinary calls retain FIFO waiting.
-                    if len(calls) >= MAX_PENDING_WORKER_TOOL_CALLS:
-                        await asyncio.wait(calls, return_when=asyncio.FIRST_COMPLETED)
-                    if (isinstance(message, ToolCall) and message.method == "llm_chat"
-                            and message.kwargs.get("stream") is True):
-                        async def open_stream(call: ToolCall = message) -> LlmChatFrameStream:
-                            if proxy is None:
-                                raise RuntimeError("no tool invoker bound in this context")
-                            return await proxy.invoke_llm_chat_stream(kwargs=call.kwargs)
+                            _cancel_streams(streams)
+                            protocol_violation = exc
+                            break
+                        # Controls are serviced at capacity; excess ordinary calls retain FIFO waiting.
+                        if len(calls) >= MAX_PENDING_WORKER_TOOL_CALLS:
+                            await asyncio.wait(calls, return_when=asyncio.FIRST_COMPLETED)
+                        if (isinstance(message, ToolCall) and message.method == "llm_chat"
+                                and message.kwargs.get("stream") is True):
+                            async def open_stream(call: ToolCall = message) -> LlmChatFrameStream:
+                                if proxy is None:
+                                    raise RuntimeError("no tool invoker bound in this context")
+                                return await proxy.invoke_llm_chat_stream(kwargs=call.kwargs)
 
-                        stream = SupervisorToolStream(message, open_stream, reply_stream)
-                        streams[message.call_id] = stream
-                        call_task = asyncio.create_task(stream.run())
-                        stream.task = call_task
+                            stream = SupervisorToolStream(message, open_stream, reply_stream)
+                            streams[message.call_id] = stream
+                            call_task = asyncio.create_task(stream.run())
+                            stream.task = call_task
+                            stream_tasks.add(call_task)
 
-                        def stream_done(task: asyncio.Task[None], call_id: int = message.call_id) -> None:
-                            streams.pop(call_id, None)
-                            if not task.cancelled() and task.exception() is not None:
-                                # The shared connection could not carry a terminal reply.
-                                # Closing it wakes the worker rather than leaving a pending read.
-                                writer.close()
+                            def stream_done(task: asyncio.Task[None], call_id: int = message.call_id) -> None:
+                                nonlocal host_stream_failure
+                                streams.pop(call_id, None)
+                                stream_exc = _host_stream_exception(task)
+                                if stream_exc is not None:
+                                    host_stream_failure = host_stream_failure or stream_exc
+                                if not task.cancelled() and task.exception() is not None:
+                                    # The shared connection could not carry a terminal reply.
+                                    # Closing it wakes the worker rather than leaving a pending read.
+                                    writer.close()
 
-                        call_task.add_done_callback(stream_done)
-                    else:
-                        call_task = asyncio.create_task(execute(message, image_data))
-                    if isinstance(message, ImageUpload):
-                        image_call = call_task
-                    calls.add(call_task)
-                    call_task.add_done_callback(calls.discard)
+                            call_task.add_done_callback(stream_done)
+                        else:
+                            call_task = asyncio.create_task(execute(message, image_data))
+                        if isinstance(message, ImageUpload):
+                            image_call = call_task
+                        calls.add(call_task)
+                        call_task.add_done_callback(calls.discard)
+                except (BrokenPipeError, ConnectionResetError, WorkerTransportError) as exc:
+                    channel_disconnect = _WorkerChannelClosedError(
+                        type(exc).__name__,
+                        worker_child,
+                        setup_complete=setup_complete,
+                    )
             finally:
                 completion.seal()
                 active = False
@@ -1100,6 +1175,50 @@ class SandboxHarness:
                     if not result_received or not compiler._oom_draining():
                         raise
                     logger.exception("preserving received OOM-drain result while retaining worker cleanup ownership")
+
+            return self._resolve_child_outcome(
+                host_stream_failure=host_stream_failure or _first_host_stream_failure(stream_tasks),
+                query_result=query_result,
+                protocol_violation=protocol_violation,
+                channel_disconnect=channel_disconnect,
+            )
+
+    def _resolve_child_outcome(
+        self,
+        *,
+        host_stream_failure: BaseException | None,
+        query_result: QueryResult | None,
+        protocol_violation: WorkerMessageViolationError | None,
+        channel_disconnect: _WorkerChannelClosedError | None,
+    ) -> Any:
+        if host_stream_failure is not None:
+            raise _HostStreamFailureError(host_stream_failure) from host_stream_failure
+        if query_result is not None:
+            return self._unwrap_result(query_result)
+        if protocol_violation is not None:
+            return self._unwrap_result(
+                QueryResult(
+                    error=WorkerError(
+                        code="UnhandledException",
+                        exception="WorkerMessageViolationError",
+                        message=str(protocol_violation),
+                    )
+                )
+            )
+        if channel_disconnect is not None:
+            raise channel_disconnect
+        raise RuntimeError("entrypoint worker loop exited without outcome")
+
+    def _is_isolated_worker_failure(self, compiler: _Compiler, exc: _WorkerChannelClosedError) -> bool:
+        if not exc.setup_complete or self._closing or self._retired.is_set():
+            return False
+        if compiler.failure is not None or compiler.close_task is not None:
+            return False
+        if compiler.process is not None and compiler.process.poll() is not None:
+            return False
+        if not exc.child.exited.done() or exc.child.exited.cancelled():
+            return False
+        return exc.child.exited.result() >= 0
 
     def _prepare_workspace(self, admission: SandboxAdmission) -> str | None:
         if os.path.ismount("/sandbox/problem-inputs"):
@@ -1211,6 +1330,59 @@ class SandboxHarness:
             raise
         if cancellation is not None:
             raise cancellation
+
+
+def _host_stream_exception(task: asyncio.Task[None]) -> BaseException | None:
+    if not task.done() or task.cancelled():
+        return None
+    exc = task.exception()
+    if exc is None or isinstance(exc, (_StreamReplyChannelError, StreamReplyDeliveryTimeoutError)):
+        return None
+    return exc
+
+
+def _first_host_stream_failure(stream_tasks: set[asyncio.Task[None]]) -> BaseException | None:
+    for task in stream_tasks:
+        exc = _host_stream_exception(task)
+        if exc is not None:
+            return exc
+    return None
+
+
+async def _await_worker_ready(reader: asyncio.StreamReader) -> None:
+    frame = await read_frame(reader)
+    try:
+        decode_worker_ready(frame)
+    except (ValueError, WorkerMessageViolationError) as exc:
+        raise RuntimeError("invalid frame before worker setup completion") from exc
+
+
+def _cancel_streams(streams: dict[int, SupervisorToolStream]) -> None:
+    for stream in streams.values():
+        if stream.task is not None and not stream.task.done() and not stream.task.cancelling():
+            stream.task.cancel()
+
+
+def _apply_stream_control(
+    streams: dict[int, SupervisorToolStream],
+    message: ToolStreamRead | ToolStreamClose,
+) -> None:
+    stream = streams.get(message.call_id)
+    if stream is None:
+        raise WorkerMessageViolationError("control for unknown stream")
+    if isinstance(message, ToolStreamRead):
+        stream.read()
+    else:
+        stream.close()
+
+
+def _validate_worker_result(message: QueryResult) -> None:
+    if message.error is not None and message.error.code not in {
+        "PreloadFailed",
+        "MissingEntrypoint",
+        "UnhandledException",
+    }:
+        raise WorkerMessageViolationError("worker cannot report infrastructure failures")
 
 
 def _close_fd(fd: int) -> None:

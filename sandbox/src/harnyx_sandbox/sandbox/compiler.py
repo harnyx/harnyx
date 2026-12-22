@@ -47,6 +47,7 @@ from harnyx_sandbox.sandbox.worker_protocol import (
     ToolStreamClose,
     ToolStreamRead,
     WorkerError,
+    WorkerReady,
     encode,
     load_json,
     read_frame,
@@ -494,6 +495,7 @@ async def run_query(channel: socket.socket, preload_failure: WorkerError | None,
 
 
 _BLOCKED_FLAT_FALLBACK_IMPORT_ROOTS = frozenset({"pypdfium2", "pypdfium2_raw", "PIL"})
+PRE_EXEC_INFRA_EXIT_CODE = 125
 
 
 class _BlockedImportFinder(importlib.abc.MetaPathFinder):
@@ -528,6 +530,19 @@ def install_flat_fallback_pdf_import_guard() -> None:
     sys.meta_path.insert(0, _BlockedImportFinder(_BLOCKED_FLAT_FALLBACK_IMPORT_ROOTS))
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
+def _log_pre_exec_failure(exc: BaseException) -> None:
+    message = f"sandbox worker pre-exec setup failed: {type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace")
+    with contextlib.suppress(OSError):
+        os.write(2, message)
+
+
 def child_main(
     fds: list[int],
     code: types.CodeType,
@@ -536,22 +551,22 @@ def child_main(
     *,
     allow_pdf_wheels: bool = True,
 ) -> None:
-    channel_fd, stdout_fd, stderr_fd = fds
-    os.dup2(stdout_fd, 1)
-    os.dup2(stderr_fd, 2)
-    for value in os.listdir("/proc/self/fd"):
-        fd = int(value)
-        if fd not in (channel_fd, 1, 2):
-            with contextlib.suppress(OSError):
-                os.close(fd)
-    # Both layers must be unbuffered: os._exit deliberately skips Python cleanup.
-    sys.stdout = io.TextIOWrapper(
-        os.fdopen(1, "wb", buffering=0, closefd=False), encoding="utf-8", errors="replace", write_through=True
-    )
-    sys.stderr = io.TextIOWrapper(
-        os.fdopen(2, "wb", buffering=0, closefd=False), encoding="utf-8", errors="replace", write_through=True
-    )
     try:
+        channel_fd, stdout_fd, stderr_fd = fds
+        os.dup2(stdout_fd, 1)
+        os.dup2(stderr_fd, 2)
+        for value in os.listdir("/proc/self/fd"):
+            fd = int(value)
+            if fd not in (channel_fd, 1, 2):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        # Both layers must be unbuffered: os._exit deliberately skips Python cleanup.
+        sys.stdout = io.TextIOWrapper(
+            os.fdopen(1, "wb", buffering=0, closefd=False), encoding="utf-8", errors="replace", write_through=True
+        )
+        sys.stderr = io.TextIOWrapper(
+            os.fdopen(2, "wb", buffering=0, closefd=False), encoding="utf-8", errors="replace", write_through=True
+        )
         restrict_worker()
         if not allow_pdf_wheels:
             install_flat_fallback_pdf_import_guard()
@@ -562,6 +577,12 @@ def child_main(
             tempfile.tempdir = None
             if tempfile.gettempdir() != workspace:
                 raise OSError("query temporary directory is unavailable")
+        # Signal trusted setup completion before any miner code executes.
+        _write_all(channel_fd, encode(WorkerReady()))
+    except BaseException as exc:
+        _log_pre_exec_failure(exc)
+        os._exit(PRE_EXEC_INFRA_EXIT_CODE)
+    try:
         preload_failure = initialize_module(code, path)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -576,6 +597,16 @@ def child_main(
     finally:
         # No asyncio.run shutdown: miner tasks may suppress cancellation forever.
         os._exit(0)
+
+
+def _activate_gate(gate: int) -> None:
+    try:
+        # A child can exit before activation (for example, pre-exec
+        # cgroup failure); keep the shared compiler alive for peers.
+        with contextlib.suppress(BrokenPipeError):
+            os.write(gate, b"1")
+    finally:
+        os.close(gate)
 
 
 def main() -> None:
@@ -616,10 +647,7 @@ def main() -> None:
             if command["kind"] == "activate":
                 gate = gates.pop(command["id"], None)
                 if gate is not None:
-                    try:
-                        os.write(gate, b"1")
-                    finally:
-                        os.close(gate)
+                    _activate_gate(gate)
                 continue
             fds: list[int] = []
             for level, kind, payload in ancillary:
@@ -640,9 +668,9 @@ def main() -> None:
                         cgroup_fd = fds.pop()
                         try:
                             if os.write(cgroup_fd, b"0") != 1:
-                                os._exit(125)
+                                os._exit(PRE_EXEC_INFRA_EXIT_CODE)
                         except OSError:
-                            os._exit(125)
+                            os._exit(PRE_EXEC_INFRA_EXIT_CODE)
                         finally:
                             with contextlib.suppress(OSError):
                                 os.close(cgroup_fd)

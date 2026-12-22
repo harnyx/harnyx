@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import struct
@@ -601,3 +602,463 @@ def test_evaluation_workspaces_require_launcher_mount(monkeypatch, mounted, isol
     assert workspace_factory.call_count == int(mounted)
     assert (runtime._workspaces is not None) is mounted
     assert runtime._slots is not None and runtime._slots._value == (3 if isolated else 10)
+
+
+def test_compiler_activate_gate_suppresses_broken_pipe_and_closes_fd():
+    import errno
+
+    from harnyx_sandbox.sandbox.compiler import _activate_gate
+
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+
+    _activate_gate(write_fd)
+
+    with pytest.raises(OSError) as exc:
+        os.fstat(write_fd)
+    assert exc.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "exit_code"),
+    [
+        ("BrokenPipeError", 7),
+        ("WorkerTransportError", 7),
+        # Miner calling os._exit(125) after trusted setup must still be miner-attributed.
+        ("WorkerTransportError", 125),
+    ],
+)
+async def test_harness_isolates_per_query_worker_disconnect_on_healthy_compiler(
+    harness, monkeypatch, failure_kind, exit_code
+):
+    import socket
+
+    from harnyx_sandbox.sandbox.harness import _Child
+    from harnyx_sandbox.sandbox.worker_protocol import QueryResult, WorkerReady, encode
+
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(None)
+    call_index = 0
+    peer_sockets: list[socket.socket] = []
+
+    class HealthyFakeCompiler:
+        generation = "gen-healthy"
+        failure = None
+        close_task = None
+        process = Mock(poll=Mock(return_value=None))
+
+        def __init__(self) -> None:
+            self.ready = ready
+            self.children: dict[str, _Child] = {}
+
+        async def fork(self, key: str, fds: tuple[int, ...], *, workspace: str | None = None) -> _Child:
+            del workspace
+            nonlocal call_index
+            call_index += 1
+            channel_fd = os.dup(fds[0])
+            sock = socket.socket(fileno=channel_fd)
+            sock.setblocking(True)
+            peer_sockets.append(sock)
+            spawned = loop.create_future()
+            exited = loop.create_future()
+            spawned.set_result(1000 + call_index)
+            child = _Child(spawned=spawned, exited=exited, requested=True)
+            self.children[key] = child
+            sock.sendall(encode(WorkerReady()))
+            if call_index == 1:
+                if failure_kind == "WorkerTransportError":
+                    # Drain the invocation frame, then close to produce clean EOF (WorkerTransportError).
+                    sock.setblocking(False)
+
+                    def close_after_request(peer: socket.socket = sock) -> None:
+                        loop.remove_reader(peer.fileno())
+                        with contextlib.suppress(OSError):
+                            peer.recv(4096)
+                        peer.close()
+
+                    loop.add_reader(sock.fileno(), close_after_request)
+                exited.set_result(exit_code << 8)
+            else:
+                sock.sendall(encode(QueryResult(result={"ok": True})))
+                exited.set_result(0)
+            return child
+
+        async def stop_child(self, key: str) -> None:
+            self.children.pop(key, None)
+
+        async def close(self) -> None:
+            for sock in peer_sockets:
+                sock.close()
+
+    harness._compiler = HealthyFakeCompiler()  # type: ignore[assignment]
+    harness._slots = asyncio.Semaphore(1)
+
+    if failure_kind == "BrokenPipeError":
+        original_read_frame = harness_module.read_frame
+        read_count = 0
+
+        async def fail_post_ready_read(reader: asyncio.StreamReader) -> bytes:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 2:
+                raise BrokenPipeError("worker socket broken during tool reply")
+            return await original_read_frame(reader)
+
+        monkeypatch.setattr(harness_module, "read_frame", fail_post_ready_read)
+
+    with pytest.raises(HTTPException) as exc:
+        await harness.invoke("probe", body())
+    assert exc.value.status_code == 500
+    assert exc.value.detail == {
+        "code": "UnhandledException",
+        "error": f"entrypoint worker terminated unexpectedly: {failure_kind}",
+        "exception": failure_kind,
+    }
+    # Compiler remains healthy and capacity is cleanly reused for the next query.
+    assert await harness.invoke("probe", body()) == {"ok": True}
+    assert harness._slots._value == 1
+
+
+@pytest.mark.parametrize("scenario", ["compiler_dead", "pre_setup_loss"])
+async def test_harness_preserves_validator_error_when_compiler_died_or_pre_setup_failed(
+    harness, monkeypatch, scenario
+):
+    import socket
+
+    from harnyx_sandbox.sandbox.compiler import PRE_EXEC_INFRA_EXIT_CODE
+    from harnyx_sandbox.sandbox.harness import _Child
+    from harnyx_sandbox.sandbox.worker_protocol import WorkerReady, encode
+
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(None)
+    peer_sockets: list[socket.socket] = []
+
+    class FailingFakeCompiler:
+        generation = "gen-infra"
+        close_task = None
+        process = Mock(poll=Mock(return_value=None))
+
+        def __init__(self) -> None:
+            self.ready = ready
+            self.failure: Exception | None = None
+            self.children: dict[str, _Child] = {}
+
+        async def fork(self, key: str, fds: tuple[int, ...], *, workspace: str | None = None) -> _Child:
+            del workspace
+            sock = socket.socket(fileno=os.dup(fds[0]))
+            sock.setblocking(True)
+            peer_sockets.append(sock)
+            spawned = loop.create_future()
+            exited = loop.create_future()
+            spawned.set_result(2000)
+            child = _Child(spawned=spawned, exited=exited, requested=True)
+            self.children[key] = child
+            if scenario == "compiler_dead":
+                sock.sendall(encode(WorkerReady()))
+                self.failure = RuntimeError("compiler connection closed")
+                exited.set_result(-1)
+            else:
+                # Worker exited during pre-exec setup before emitting WorkerReady.
+                sock.close()
+                exited.set_result(PRE_EXEC_INFRA_EXIT_CODE << 8)
+            return child
+
+        async def stop_child(self, key: str) -> None:
+            self.children.pop(key, None)
+
+        async def close(self) -> None:
+            for sock in peer_sockets:
+                sock.close()
+
+    harness._compiler = FailingFakeCompiler()  # type: ignore[assignment]
+
+    if scenario == "compiler_dead":
+        original_read_frame = harness_module.read_frame
+        read_count = 0
+
+        async def raise_broken_pipe_after_ready(reader: asyncio.StreamReader) -> bytes:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 2:
+                raise BrokenPipeError("pipe closed")
+            return await original_read_frame(reader)
+
+        monkeypatch.setattr(harness_module, "read_frame", raise_broken_pipe_after_ready)
+
+    with pytest.raises(HTTPException) as exc:
+        await harness.invoke("probe", body())
+    assert exc.value.status_code == 500
+    assert exc.value.detail == {
+        "error": "entrypoint worker failed",
+        "exception": "BrokenPipeError" if scenario == "compiler_dead" else "WorkerTransportError",
+    }
+
+
+@pytest.mark.parametrize(
+    ("close_exc", "expected_exception", "scenario"),
+    [
+        (RuntimeError("upstream proxy stream close failed"), "RuntimeError", "direct_close_failure"),
+        (TimeoutError("upstream proxy stream close timed out"), "TimeoutError", "timeout_close_failure"),
+        (RuntimeError("late upstream close failed"), "RuntimeError", "eof_before_aclose_failure"),
+        (RuntimeError("upstream close failed before close control"), "RuntimeError", "tool_stream_close_race"),
+        (RuntimeError("upstream close failed with buffered result"), "RuntimeError", "buffered_query_result_race"),
+    ],
+)
+async def test_harness_preserves_validator_error_on_host_side_stream_close_failure(
+    tmp_path, monkeypatch, close_exc, expected_exception, scenario
+):
+    """Host-side stream failures must stay validator-owned HTTP 500 across close, timeout, EOF, and race paths."""
+    import socket
+
+    from harnyx_sandbox.sandbox.harness import _Child
+    from harnyx_sandbox.sandbox.worker_protocol import (
+        QueryResult,
+        ToolCall,
+        ToolStreamClose,
+        ToolStreamRead,
+        WorkerReady,
+        encode,
+    )
+
+    from harnyx_miner_sdk.tools.llm_chat_stream_models import LlmChatCompletedFrame
+
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(None)
+    peer_sockets: list[socket.socket] = []
+    aclose_entered = asyncio.Event()
+    release_aclose = asyncio.Event()
+    saw_unknown_stream_violation = False
+
+    class UpstreamCloseFailureStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return LlmChatCompletedFrame(result={"text": "done"})
+
+        async def aclose(self) -> None:
+            aclose_entered.set()
+            if scenario == "eof_before_aclose_failure":
+                await release_aclose.wait()
+            raise close_exc
+
+    class FakeProxy:
+        async def invoke_llm_chat_stream(self, *, kwargs):
+            del kwargs
+            return UpstreamCloseFailureStream()
+
+        async def aclose(self) -> None:
+            return None
+
+    class HealthyStreamCompiler:
+        generation = "gen-stream"
+        failure = None
+        close_task = None
+        process = Mock(poll=Mock(return_value=None))
+
+        def __init__(self) -> None:
+            self.ready = ready
+            self.children: dict[str, _Child] = {}
+
+        async def fork(self, key: str, fds: tuple[int, ...], *, workspace: str | None = None) -> _Child:
+            del workspace
+            sock = socket.socket(fileno=os.dup(fds[0]))
+            sock.setblocking(True)
+            peer_sockets.append(sock)
+            spawned = loop.create_future()
+            exited = loop.create_future()
+            spawned.set_result(3000)
+            child = _Child(spawned=spawned, exited=exited, requested=True)
+            self.children[key] = child
+            sock.sendall(encode(WorkerReady()))
+            sock.sendall(
+                encode(
+                    ToolCall(
+                        call_id=1,
+                        method="llm_chat",
+                        args=[],
+                        kwargs={
+                            "stream": True,
+                            "provider": "chutes",
+                            "model": "test",
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                    )
+                )
+            )
+            sock.sendall(encode(ToolStreamRead(call_id=1)))
+            if scenario == "eof_before_aclose_failure":
+                async def close_worker_then_release_aclose(peer: socket.socket = sock) -> None:
+                    await aclose_entered.wait()
+                    # Worker hits EOF before upstream.aclose() finishes raising.
+                    peer.close()
+                    await asyncio.sleep(0.02)
+                    release_aclose.set()
+
+                loop.create_task(close_worker_then_release_aclose())
+            elif scenario == "buffered_query_result_race":
+                sock.sendall(encode(QueryResult(result={"buffered": True})))
+            exited.set_result(0)
+            return child
+
+        async def stop_child(self, key: str) -> None:
+            self.children.pop(key, None)
+
+        async def close(self) -> None:
+            for sock in peer_sockets:
+                sock.close()
+
+    if scenario == "tool_stream_close_race":
+        original_read_frame = harness_module.read_frame
+        original_apply_stream_control = harness_module._apply_stream_control
+        read_count = 0
+
+        async def deliver_close_after_stream_failed(reader: asyncio.StreamReader) -> bytes:
+            nonlocal read_count
+            read_count += 1
+            if read_count == 4:
+                await aclose_entered.wait()
+                # Yield twice so stream_done pops streams[1] before ToolStreamClose is processed.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                return encode(ToolStreamClose(call_id=1))[8:]
+            return await original_read_frame(reader)
+
+        def spy_apply_stream_control(streams, message):
+            nonlocal saw_unknown_stream_violation
+            try:
+                return original_apply_stream_control(streams, message)
+            except WorkerResultProtocolError:
+                saw_unknown_stream_violation = True
+                raise
+
+        monkeypatch.setattr(harness_module, "read_frame", deliver_close_after_stream_failed)
+        monkeypatch.setattr(harness_module, "_apply_stream_control", spy_apply_stream_control)
+
+    agent = tmp_path / "agent.py"
+    agent.write_text(SOURCE)
+    runtime = SandboxHarness(artifact_path=str(agent), tool_factory=lambda _cfg, _hdrs: FakeProxy())
+    runtime._compiler = HealthyStreamCompiler()  # type: ignore[assignment]
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await runtime.invoke("probe", body())
+        assert exc.value.status_code == 500
+        assert exc.value.detail == {
+            "error": "entrypoint worker failed",
+            "exception": expected_exception,
+        }
+        if scenario == "tool_stream_close_race":
+            assert saw_unknown_stream_violation
+    finally:
+        await runtime.close()
+
+
+async def test_harness_isolates_blocked_worker_stream_reply_timeout_as_miner_error(tmp_path, monkeypatch):
+    """A worker that blocks its stream until terminal reply delivery times out remains miner-attributed."""
+    import socket
+
+    from harnyx_sandbox.sandbox.harness import _Child
+    from harnyx_sandbox.sandbox.worker_protocol import StreamReply, ToolCall, WorkerReady, encode
+
+    from harnyx_miner_sdk.tools.llm_chat_stream_models import LlmChatCompletedFrame
+
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(None)
+    peer_sockets: list[socket.socket] = []
+
+    class HealthyUpstreamStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return LlmChatCompletedFrame(result={"text": "ok"})
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeProxy:
+        async def invoke_llm_chat_stream(self, *, kwargs):
+            del kwargs
+            return HealthyUpstreamStream()
+
+        async def aclose(self) -> None:
+            return None
+
+    class BlockedWorkerCompiler:
+        generation = "gen-blocked-stream"
+        failure = None
+        close_task = None
+        process = Mock(poll=Mock(return_value=None))
+
+        def __init__(self) -> None:
+            self.ready = ready
+            self.children: dict[str, _Child] = {}
+
+        async def fork(self, key: str, fds: tuple[int, ...], *, workspace: str | None = None) -> _Child:
+            del workspace
+            sock = socket.socket(fileno=os.dup(fds[0]))
+            sock.setblocking(True)
+            peer_sockets.append(sock)
+            spawned = loop.create_future()
+            exited = loop.create_future()
+            spawned.set_result(4000)
+            child = _Child(spawned=spawned, exited=exited, requested=True)
+            self.children[key] = child
+            sock.sendall(encode(WorkerReady()))
+            sock.sendall(
+                encode(
+                    ToolCall(
+                        call_id=1,
+                        method="llm_chat",
+                        args=[],
+                        kwargs={
+                            "stream": True,
+                            "provider": "chutes",
+                            "model": "test",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "timeout": 0.02,
+                        },
+                    )
+                )
+            )
+            exited.set_result(0)
+            return child
+
+        async def stop_child(self, key: str) -> None:
+            self.children.pop(key, None)
+
+        async def close(self) -> None:
+            for sock in peer_sockets:
+                sock.close()
+
+    original_send = harness_module.send
+
+    async def block_terminal_stream_reply(writer: asyncio.StreamWriter, message) -> None:
+        if isinstance(message, StreamReply) and message.kind == "frame":
+            # Simulate a stalled worker refusing to drain the terminal error frame.
+            await asyncio.Future()
+        await original_send(writer, message)
+
+    monkeypatch.setattr(harness_module, "send", block_terminal_stream_reply)
+
+    agent = tmp_path / "agent.py"
+    agent.write_text(SOURCE)
+    runtime = SandboxHarness(artifact_path=str(agent), tool_factory=lambda _cfg, _hdrs: FakeProxy())
+    runtime._compiler = BlockedWorkerCompiler()  # type: ignore[assignment]
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await runtime.invoke("probe", body())
+        assert exc.value.status_code == 500
+        assert exc.value.detail["code"] == "UnhandledException"
+    finally:
+        await runtime.close()

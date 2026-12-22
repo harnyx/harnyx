@@ -18,13 +18,22 @@ from harnyx_commons.sandbox.docker import CgroupIsolationSetupError, DockerSandb
 from harnyx_commons.sandbox.manager import SandboxDeployment, SandboxStartError
 from harnyx_commons.sandbox.options import BlockIOLimits, SandboxOptions
 from harnyx_commons.sandbox.state import resolve_artifact_state_mount
-from harnyx_validator.infrastructure.artifact_storage_helper import IMAGE_BYTES, Reply, Request, RuntimeOwner, Slot
+from harnyx_validator.infrastructure.artifact_storage_helper import (
+    IMAGE_BYTES,
+    SLOT_COUNT,
+    ArtifactStorageExhaustedError,
+    Reply,
+    Request,
+    RuntimeOwner,
+    Slot,
+)
 from harnyx_validator.infrastructure.competition_inputs import VerifiedInputFiles, stage_inputs
 
 logger = logging.getLogger(__name__)
 _LABEL = "ai.harnyx.artifact-storage"
 _MODULE = "harnyx_validator.infrastructure.artifact_storage_helper"
 _PYTHON = "/workspace/.venv/bin/python"
+_EXHAUSTED_RECLAIM_BUDGET_SECONDS = 15.0
 
 
 class _State(BaseModel):
@@ -141,12 +150,19 @@ class ArtifactStorageSandboxManager:
         self._gate_deployments: dict[str, str] = {}
         self._uncertain_containers: set[str] = set()
         self._uncertain_gate_volumes: set[str] = set()
+        self._reclaim_sweep_cursor = 0
 
-    def _run(self, *args: str, data: str | None = None) -> str:
+    def _run(self, *args: str, data: str | None = None, timeout: float | None = None) -> str:
         self.stage = "docker " + " ".join(args[:2])
+        effective_timeout = 145.0 if timeout is None else max(0.1, timeout)
         try:
             result = subprocess.run(  # noqa: S603
-                [self._docker, *args], input=data, capture_output=True, text=True, check=True, timeout=145,
+                [self._docker, *args],
+                input=data,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=effective_timeout,
             )
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"artifact storage {args[:2]} exit {exc.returncode}: {exc.stderr[-4000:]}") from exc
@@ -156,34 +172,63 @@ class ArtifactStorageSandboxManager:
             raise RuntimeError(f"artifact storage {args[:2]} timed out: {message[-4000:]}") from exc
         return result.stdout.strip()
 
-    def _container(self, name: str) -> _Container | None:
-        ids = self._run("container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$")
+    def _container(self, name: str, *, timeout: float | None = None) -> _Container | None:
+        if timeout is None:
+            ids = self._run("container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$")
+            if not ids:
+                return None
+            containers = TypeAdapter(list[_Container]).validate_json(self._run("inspect", name))
+            return containers[0]
+        deadline = time.monotonic() + timeout
+        ids = self._run("container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$", timeout=timeout)
         if not ids:
             return None
-        containers = TypeAdapter(list[_Container]).validate_json(self._run("inspect", name))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"container inspect budget exhausted for {name}")
+        containers = TypeAdapter(list[_Container]).validate_json(self._run("inspect", name, timeout=remaining))
         return containers[0]
 
-    def _volume(self, name: str) -> _Volume | None:
-        names = self._run("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{name}$")
+    def _volume(self, name: str, *, timeout: float | None = None) -> _Volume | None:
+        if timeout is None:
+            names = self._run("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{name}$")
+            if name not in names.splitlines():
+                return None
+            return TypeAdapter(list[_Volume]).validate_json(self._run("volume", "inspect", name))[0]
+        deadline = time.monotonic() + timeout
+        names = self._run("volume", "ls", "--format", "{{.Name}}", "--filter", f"name=^{name}$", timeout=timeout)
         if name not in names.splitlines():
             return None
-        return TypeAdapter(list[_Volume]).validate_json(self._run("volume", "inspect", name))[0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"volume inspect budget exhausted for {name}")
+        return TypeAdapter(list[_Volume]).validate_json(self._run("volume", "inspect", name, timeout=remaining))[0]
 
     def _owned(self, labels: dict[str, str] | None) -> None:
         if labels is None or labels.get(_LABEL) != self._pool:
             raise RuntimeError("artifact storage resource ownership uncertain; retained")
 
-    def _request(self, request: Request) -> Reply:
+    def _request(self, request: Request, *, timeout: float | None = None) -> Reply:
         try:
-            raw = self._run(
-                "exec", "-i", self._helper, _PYTHON, "-m", _MODULE,
-                data=request.model_dump_json() + "\n",
-            )
+            if timeout is None:
+                raw = self._run(
+                    "exec", "-i", self._helper, _PYTHON, "-m", _MODULE,
+                    data=request.model_dump_json() + "\n",
+                )
+            else:
+                raw = self._run(
+                    "exec", "-i", self._helper, _PYTHON, "-m", _MODULE,
+                    data=request.model_dump_json() + "\n",
+                    timeout=timeout,
+                )
         finally:
             self.stage = f"helper {request.action}"
         reply = Reply.model_validate_json(raw)
         if reply.error is not None:
-            raise RuntimeError(f"artifact storage {request.action}: {reply.error}\n{reply.error_trace or ''}")
+            message = f"artifact storage {request.action}: {reply.error}\n{reply.error_trace or ''}"
+            if reply.error_code == "exhausted":
+                raise ArtifactStorageExhaustedError(message)
+            raise RuntimeError(message)
         return reply
 
     def recover(self, *, sandbox_labels: dict[str, str], sandbox_name_prefix: str) -> None:
@@ -247,6 +292,7 @@ class ArtifactStorageSandboxManager:
                 raise RuntimeError("stale sandbox gate volume removal unconfirmed; storage recovery blocked")
             for slot in self._request(Request(action="list")).slots:
                 self._reclaim(slot)
+            self._reclaim_sweep_cursor = 0
             # A real prepare/mount/cleanup proves permissions and utilities at
             # recovery, before marking this manager ready. It uses one fixed slot.
             probe = self._prepare(f"{sandbox_name_prefix}storage-probe")
@@ -305,8 +351,57 @@ class ArtifactStorageSandboxManager:
     def _filesystem(self, slot: Slot) -> str:
         return f"{self._pool}-slot-{slot.index}"
 
+    def _active_consumers(self) -> set[str]:
+        with self._preparations:
+            return (
+                set(self._deployments.values())
+                | set(self._gate_deployments.values())
+                | set(self._preparing)
+            )
+
+    def _reclaim_one_unreferenced_slot(self, *, exclude: set[str]) -> bool:
+        """Reclaim at most one unreferenced slot under a rotating, bounded sweep budget."""
+        with self._preparations:
+            if self._uncertain_stop:
+                return False
+        deadline = time.monotonic() + _EXHAUSTED_RECLAIM_BUDGET_SECONDS
+        list_timeout = deadline - time.monotonic()
+        if list_timeout <= 0:
+            return False
+        try:
+            slots = self._request(Request(action="list"), timeout=list_timeout).slots
+        except Exception:
+            logger.warning(
+                "failed listing slots while attempting exhausted-pool reclamation",
+                exc_info=True,
+            )
+            return False
+        active = self._active_consumers() | exclude
+        ordered = sorted(slots, key=lambda slot: (slot.index - self._reclaim_sweep_cursor) % SLOT_COUNT)
+        for slot in ordered:
+            if slot.consumer in active:
+                continue
+            if time.monotonic() >= deadline:
+                break
+            self._reclaim_sweep_cursor = (slot.index + 1) % SLOT_COUNT
+            try:
+                self._reclaim(slot, deadline=deadline)
+                return True
+            except Exception:
+                logger.warning(
+                    "unreferenced artifact storage slot reclamation failed; allocation retained",
+                    extra={"consumer": slot.consumer, "slot_index": slot.index},
+                    exc_info=True,
+                )
+        return False
+
     def _prepare(self, consumer: str) -> Slot:
-        slot = self._request(Request(action="prepare", consumer=consumer)).slots[0]
+        try:
+            slot = self._request(Request(action="prepare", consumer=consumer)).slots[0]
+        except ArtifactStorageExhaustedError:
+            if not self._reclaim_one_unreferenced_slot(exclude={consumer}):
+                raise
+            slot = self._request(Request(action="prepare", consumer=consumer)).slots[0]
         name = self._filesystem(slot)
         if self._volume(name) is not None:
             raise RuntimeError(f"unexpected existing filesystem volume {name}; allocation retained")
@@ -332,11 +427,27 @@ class ArtifactStorageSandboxManager:
             iops=self._iops, bytes_per_second=self._bytes_per_second,
         )
 
-    def _reclaim(self, slot: Slot) -> None:
-        if self._container(slot.consumer) is not None:
+    @staticmethod
+    def _remaining_budget(deadline: float | None, *, slot_index: int) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"slot {slot_index}: reclaim budget exhausted; retained")
+        return remaining
+
+    def _reclaim(self, slot: Slot, *, deadline: float | None = None) -> None:
+        remaining = self._remaining_budget(deadline, slot_index=slot.index)
+        existing_container = (
+            self._container(slot.consumer)
+            if remaining is None
+            else self._container(slot.consumer, timeout=remaining)
+        )
+        if existing_container is not None:
             raise RuntimeError(f"slot {slot.index}: consumer remains; storage retained")
         name = self._filesystem(slot)
-        volume = self._volume(name)
+        remaining = self._remaining_budget(deadline, slot_index=slot.index)
+        volume = self._volume(name) if remaining is None else self._volume(name, timeout=remaining)
         if volume is not None:
             self._owned(volume.labels)
             expected = str(PurePosixPath(self._mountpoint) / f"slot-{slot.index}.node")
@@ -345,8 +456,14 @@ class ArtifactStorageSandboxManager:
                 or (volume.options or {}).get("device") != expected
             ):
                 raise RuntimeError(f"slot {slot.index}: filesystem identity uncertain; retained")
-            self._run("volume", "rm", name)  # no force; Docker refuses remaining references
-        if self._volume(name) is not None:
+            remaining = self._remaining_budget(deadline, slot_index=slot.index)
+            if remaining is None:
+                self._run("volume", "rm", name)  # no force; Docker refuses remaining references
+            else:
+                self._run("volume", "rm", name, timeout=remaining)
+        remaining = self._remaining_budget(deadline, slot_index=slot.index)
+        still_present = self._volume(name) if remaining is None else self._volume(name, timeout=remaining)
+        if still_present is not None:
             raise RuntimeError(f"slot {slot.index}: volume removal unconfirmed")
         with self._preparations:
             self._input_roots.pop(slot.consumer, None)
@@ -356,7 +473,14 @@ class ArtifactStorageSandboxManager:
                 for workspace in directory.iterdir():
                     self._verified_inputs.forget(workspace)
                 shutil.rmtree(directory)
-        self._request(Request(action="reclaim", index=slot.index))
+        remaining = self._remaining_budget(deadline, slot_index=slot.index)
+        if remaining is None:
+            self._request(Request(action="reclaim", index=slot.index))
+        else:
+            self._request(
+                Request(action="reclaim", index=slot.index, timeout_seconds=min(120.0, remaining)),
+                timeout=remaining,
+            )
 
     def start(self, options: SandboxOptions) -> SandboxDeployment:
         # Keep launch and activation inside the lifecycle lock: otherwise close

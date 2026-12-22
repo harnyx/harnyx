@@ -29,6 +29,8 @@ _LOOP_GET_STATUS64 = 0x4C05
 _LOOP_SET_STATUS64 = 0x4C04
 _LO_FLAGS_AUTOCLEAR = 4
 _LO_FLAGS_OFFSET = 52  # offsetof(struct loop_info64, lo_flags), Linux loop.h
+_LOOP_DETACH_TIMEOUT_SECONDS = 5.0
+_LOOP_DETACH_POLL_SECONDS = 0.05
 
 
 class Slot(BaseModel):
@@ -52,19 +54,25 @@ class Request(BaseModel):
     owner: RuntimeOwner | None = None
     consumer: str = Field(default="", max_length=200)
     index: int = Field(default=0, ge=0, lt=SLOT_COUNT)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=120.0)
+
+
+class ArtifactStorageExhaustedError(RuntimeError):
+    """Raised when every fixed artifact-storage slot is currently occupied."""
 
 
 class Reply(BaseModel):
     model_config = ConfigDict(extra="forbid")
     slots: list[Slot] = Field(default_factory=list, max_length=SLOT_COUNT)
     error: str | None = None
+    error_code: Literal["exhausted"] | None = None
     error_trace: str | None = Field(default=None, max_length=12000)
     owner: RuntimeOwner | None = None
     loop_number: int | None = Field(default=None, ge=0)
 
 
-def _run(*args: str) -> None:
-    subprocess.run(args, check=True, capture_output=True, timeout=120)  # noqa: S603
+def _run(*args: str, timeout: float = 120.0) -> None:
+    subprocess.run(args, check=True, capture_output=True, timeout=max(0.1, timeout))  # noqa: S603
 
 
 def _sync_directory(root: Path) -> None:
@@ -174,7 +182,7 @@ class DiskPool:
         occupied = {slot.index for slot in self.slots()}
         available = next((i for i in range(SLOT_COUNT) if i not in occupied), None)
         if available is None:
-            raise RuntimeError("artifact storage exhausted: all 15 slots are occupied")
+            raise ArtifactStorageExhaustedError("artifact storage exhausted: all 15 slots are occupied")
         slot = Slot(index=available, consumer=consumer)
         self._save(slot)
         image = self._path(slot.index, "img")
@@ -238,8 +246,55 @@ class DiskPool:
         # Retain slot accounting until consumer and volume removal are confirmed.
         self._save(slot.model_copy(update={"phase": "active"}))
 
-    def reclaim(self, slot: Slot) -> None:
+    def _matching_loops_when_stable(
+        self,
+        slot: Slot,
+        *,
+        error_message: str,
+        deadline: float | None = None,
+    ) -> list[int]:
+        effective_deadline = time.monotonic() + _LOOP_DETACH_TIMEOUT_SECONDS if deadline is None else deadline
+        while True:
+            try:
+                return self._matching_loops(slot)
+            except OSError as exc:
+                # Linux 6.11+ returns ENXIO from lo_open while a loop device is
+                # in Lo_rundown; treat the mapping as unknown and retry until stable.
+                if exc.errno != errno.ENXIO:
+                    raise
+                if time.monotonic() >= effective_deadline:
+                    raise RuntimeError(error_message) from exc
+                time.sleep(_LOOP_DETACH_POLL_SECONDS)
+
+    def _wait_for_loop_detach(
+        self,
+        slot: Slot,
+        *,
+        error_message: str,
+        deadline: float | None = None,
+    ) -> None:
+        effective_deadline = time.monotonic() + _LOOP_DETACH_TIMEOUT_SECONDS if deadline is None else deadline
+        while True:
+            try:
+                if not self._matching_loops(slot):
+                    return
+            except OSError as exc:
+                # Linux 6.11+ returns ENXIO from lo_open while a loop device is
+                # in Lo_rundown; do not treat rundown as confirmed detachment.
+                if exc.errno != errno.ENXIO:
+                    raise
+            if time.monotonic() >= effective_deadline:
+                raise RuntimeError(error_message)
+            time.sleep(_LOOP_DETACH_POLL_SECONDS)
+
+    def reclaim(self, slot: Slot, *, timeout_seconds: float | None = None) -> None:
         """Caller has confirmed consumer and filesystem-volume absence."""
+        budget = (
+            _LOOP_DETACH_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else min(_LOOP_DETACH_TIMEOUT_SECONDS, timeout_seconds)
+        )
+        detach_deadline = time.monotonic() + budget
         image = self._path(slot.index, "img")
         if slot.phase == "reserved" and slot.device is None and slot.inode is None and image.exists():
             # Creation precedes identity persistence, but allocation/attachment
@@ -252,7 +307,11 @@ class DiskPool:
             ):
                 raise RuntimeError(f"slot {slot.index}: incomplete backing identity uncertain; retained")
             candidate = slot.model_copy(update={"device": info.st_dev, "inode": info.st_ino})
-            if self._matching_loops(candidate):
+            if self._matching_loops_when_stable(
+                candidate,
+                error_message=f"slot {slot.index}: unidentified backing attachment uncertain; retained",
+                deadline=detach_deadline,
+            ):
                 raise RuntimeError(f"slot {slot.index}: unidentified backing already attached; retained")
             slot = candidate
             self._save(slot)
@@ -262,20 +321,37 @@ class DiskPool:
             info = image.stat()
             if (info.st_dev, info.st_ino) != (slot.device, slot.inode):
                 raise RuntimeError(f"slot {slot.index}: backing identity uncertain; retained")
-            for number in self._matching_loops(slot):
+            for number in self._matching_loops_when_stable(
+                slot,
+                error_message=f"slot {slot.index}: loop detach unconfirmed; retained",
+                deadline=detach_deadline,
+            ):
                 node = self._path(slot.index, "node")
                 self._node(node, number)
                 if self._mapping(node) != (slot.device, slot.inode):
                     raise RuntimeError(f"slot {slot.index}: mapping changed; retained")
-                _run("losetup", "-d", str(node))
-            deadline = time.monotonic() + 5
-            while self._matching_loops(slot):
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"slot {slot.index}: loop detach unconfirmed; retained")
-                time.sleep(0.05)
+                if timeout_seconds is None:
+                    _run("losetup", "-d", str(node))
+                else:
+                    remaining = detach_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(f"slot {slot.index}: loop detach unconfirmed; retained")
+                    _run("losetup", "-d", str(node), timeout=remaining)
+            self._wait_for_loop_detach(
+                slot,
+                error_message=f"slot {slot.index}: loop detach unconfirmed; retained",
+                deadline=detach_deadline,
+            )
             image.unlink()
-        elif slot.device is not None and self._matching_loops(slot):
-            raise RuntimeError(f"slot {slot.index}: missing backing file still attached; retained")
+        elif slot.device is not None:
+            # Activated slots unlink their backing image and rely on kernel
+            # LO_FLAGS_AUTOCLEAR, which can finish detaching asynchronously
+            # right after volume unmount or OOM container teardown.
+            self._wait_for_loop_detach(
+                slot,
+                error_message=f"slot {slot.index}: missing backing file still attached; retained",
+                deadline=detach_deadline,
+            )
         self._path(slot.index, "node").unlink(missing_ok=True)
         self._path(slot.index, "pending").unlink(missing_ok=True)
         self._path(slot.index, "json").unlink()
@@ -329,7 +405,7 @@ class DiskPool:
         if request.action == "activate":
             self.activate(slot)
         else:
-            self.reclaim(slot)
+            self.reclaim(slot, timeout_seconds=request.timeout_seconds)
         return Reply()
 
 
@@ -362,6 +438,7 @@ def _serve_connection(pool: DiskPool, connection: socket.socket) -> None:
                         detail += "\nstderr=" + (exc.stderr or b"").decode(errors="replace")[-4000:]
                     reply = Reply(
                         error=f"{type(exc).__name__}: {str(exc)[:4000]}",
+                        error_code="exhausted" if isinstance(exc, ArtifactStorageExhaustedError) else None,
                         error_trace=detail[-12000:],
                     )
                 stream.write(reply.model_dump_json().encode() + b"\n")

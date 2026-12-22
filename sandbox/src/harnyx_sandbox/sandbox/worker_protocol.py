@@ -27,11 +27,17 @@ class WorkerMessageViolationError(WorkerResultProtocolError):
 
 
 class WorkerTransportError(WorkerResultProtocolError):
-    """Worker loss without enough evidence to attribute its cause."""
+    """Worker connection closed mid-frame or before terminal result."""
 
 
 class Message(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class WorkerReady(Message):
+    """Trusted child signal emitted after pre-exec setup and before miner code."""
+
+    kind: Literal["ready"] = "ready"
 
 
 class Invocation(Message):
@@ -114,6 +120,14 @@ def load_json(payload: bytes) -> object:
         return result
 
     return json.loads(payload, parse_float=finite_float, parse_constant=reject_constant, object_pairs_hook=unique_keys)
+
+
+def decode_worker_ready(payload: bytes) -> WorkerReady:
+    try:
+        load_json(payload)
+        return WorkerReady.model_validate_json(payload)
+    except RecursionError as exc:
+        raise WorkerMessageViolationError("worker JSON exceeds supported nesting depth") from exc
 
 
 def decode_worker_message(payload: bytes) -> WorkerMessage:

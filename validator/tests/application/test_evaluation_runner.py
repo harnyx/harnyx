@@ -6409,3 +6409,72 @@ def test_isolated_leaf_oom_attributes_miner_unhandled_exception_without_retry_or
     assert error.code in MINER_ATTRIBUTED_PAIR_ERROR_CODES
     assert error.code not in DELIVERY_DISQUALIFYING_VALIDATOR_PAIR_ERROR_CODES
     assert error.message == "query memory limit exceeded"
+
+
+async def test_isolated_worker_broken_pipe_does_not_abort_remaining_batch_tasks(tmp_path: Path) -> None:
+    from harnyx_commons.miner_task_failure_policy import SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION
+
+    subtensor = FakeSubtensorClient()
+    subtensor.validator_metadata = ValidatorNodeInfo(uid=41, version_key=None)
+    session_registry = FakeSessionRegistry()
+    session_manager = SessionManager(session_registry, InMemoryTokenRegistry())
+    evaluation_store = _RecordingEvaluationStore()
+    receipt_log = FakeReceiptLog()
+    runner = EvaluationRunner(
+        subtensor_client=subtensor,
+        session_manager=session_manager,
+        evaluation_records=evaluation_store,
+        receipt_log=receipt_log,
+        config=SchedulerConfig(
+            token_secret_bytes=8,
+            execution_time_limit_seconds=300.0,
+            artifact_task_parallelism=1,
+        ),
+        clock=lambda: datetime(2025, 10, 17, 12, 0, tzinfo=UTC),
+        progress=_progress(tmp_path),
+    )
+    broken_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="worker broken pipe task"),
+        reference_answer=ReferenceAnswer(text="reference broken"),
+    )
+    healthy_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="healthy follow-up task"),
+        reference_answer=ReferenceAnswer(text="reference healthy"),
+    )
+    artifact = ScriptArtifactSpec(
+        uid=7,
+        artifact_id=uuid4(),
+        content_hash="artifact-hash",
+        size_bytes=128,
+    )
+
+    class _IsolatedBrokenPipeThenSuccessOrchestrator:
+        async def evaluate(self, request: MinerTaskRunRequest) -> TaskRunOutcome:
+            if request.task.task_id == broken_task.task_id:
+                raise SandboxInvocationError(
+                    "sandbox invocation failed: HTTP 500",
+                    status_code=500,
+                    detail_code=SANDBOX_DETAIL_CODE_UNHANDLED_EXCEPTION,
+                    detail_exception="BrokenPipeError",
+                    detail_error="entrypoint worker terminated unexpectedly: BrokenPipeError",
+                    completed_at=datetime(2025, 10, 17, 12, 0, tzinfo=UTC),
+                )
+            return _successful_outcome(request)
+
+    outcome = await runner.evaluate_artifact_with_state(
+        batch_id=uuid4(),
+        artifact=artifact,
+        tasks=(broken_task, healthy_task),
+        orchestrator=cast(TaskRunOrchestrator, _IsolatedBrokenPipeThenSuccessOrchestrator()),
+    )
+
+    by_task = {submission.run.task_id: submission for submission in outcome.submissions}
+    assert set(by_task) == {broken_task.task_id, healthy_task.task_id}
+    broken_error = by_task[broken_task.task_id].run.details.error
+    assert broken_error is not None
+    assert broken_error.code is MinerTaskErrorCode.MINER_UNHANDLED_EXCEPTION
+    assert "BrokenPipeError" in broken_error.message
+    assert by_task[healthy_task.task_id].run.details.error is None
+    assert by_task[healthy_task.task_id].run.response is not None
