@@ -265,8 +265,8 @@ Black-box miners earn a performance-scaled share (`black_pool`) of total miner e
 
 At weight-read time, the platform reads the latest published complete reference-evaluation summary (from completed, non-failed white-box source batches, ordered by batch creation time descending and then batch ID descending; failed batches do not overwrite it):
 
-- For each task in that batch, up to `3` eligible black-box endpoints (ranked by `effective_score` descending, with random tie-breaking) produce candidate answers, which are judged in rank order against the generated reference answer. The first candidate that beats or ties it in a two-order pairwise judgment (`comparison_score >= 0.5`) qualifies and becomes that task's reference answer.
-- **`qualification_rate`** is the fraction of tasks in the batch that qualified (`qualified_tasks / total_tasks`, in `[0, 1]`).
+- For each deep task (`fast=false`) in that batch, up to `3` eligible black-box endpoints (ranked by `effective_score` descending, with random tie-breaking) produce candidate answers, which are judged in rank order against the generated reference answer. The first candidate that beats or ties it in a two-order pairwise judgment (`comparison_score >= 0.5`) qualifies and becomes that task's reference answer.
+- **`qualification_rate`** is the fraction of deep tasks that qualified (`qualified_deep_tasks / eligible_deep_tasks`). Fast tasks are excluded. A summary with no deep tasks has a rate of `0.0`.
 - **`win_rate`** is `1 − mean(Overall champion's per-task validator medians on qualified tasks)` (in `[0, 1]`), measuring the score margin that the white-box Overall champion gives up on qualified tasks against the black-box references.
 - When no completed reference summary exists, or `qualification_rate = 0`, `black_pool = 0`. Otherwise:
 
