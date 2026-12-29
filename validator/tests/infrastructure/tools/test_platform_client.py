@@ -37,6 +37,7 @@ from harnyx_validator.application.dto.evaluation import (
 )
 from harnyx_validator.application.ports.platform import (
     PlatformTaskAttemptIdentity,
+    PlatformToolProxyGrantExhaustedError,
     PlatformWeightsUnavailableError,
 )
 from harnyx_validator.domain.evaluation import MinerTaskRun
@@ -1253,7 +1254,7 @@ async def test_platform_tool_proxy_grant_retry_exhaustion_maps_to_grant_failed()
         grant_retry_delays_seconds=(0.0, 0.0),
     )
 
-    with pytest.raises(PlatformToolProxyInvocationError) as exc_info:
+    with pytest.raises(PlatformToolProxyGrantExhaustedError) as exc_info:
         await client.create_platform_tool_proxy_grant(
             batch_id=uuid4(),
             artifact_id=uuid4(),
@@ -1265,6 +1266,7 @@ async def test_platform_tool_proxy_grant_retry_exhaustion_maps_to_grant_failed()
 
     assert exc_info.value.status_code == 0
     assert exc_info.value.error_code == "platform_tool_proxy_grant_failed"
+    assert len({request.content for request in requests}) == 1
     assert [request.url.path for request in requests] == [
         "/v1/platform-tool-proxy/grants",
         "/v1/platform-tool-proxy/grants",
@@ -1273,7 +1275,13 @@ async def test_platform_tool_proxy_grant_retry_exhaustion_maps_to_grant_failed()
 
 
 @pytest.mark.anyio("asyncio")
-async def test_platform_tool_proxy_grant_transient_status_retry_exhaustion_maps_to_grant_failed() -> None:
+async def test_platform_tool_proxy_grant_transient_status_retry_exhaustion_maps_to_grant_failed(monkeypatch) -> None:
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -1284,10 +1292,9 @@ async def test_platform_tool_proxy_grant_transient_status_retry_exhaustion_maps_
         base_url="https://mock.local",
         hotkey=_keypair(),
         transport=httpx.MockTransport(handler),
-        grant_retry_delays_seconds=(0.0, 0.0),
     )
 
-    with pytest.raises(PlatformToolProxyInvocationError) as exc_info:
+    with pytest.raises(PlatformToolProxyGrantExhaustedError) as exc_info:
         await client.create_platform_tool_proxy_grant(
             batch_id=uuid4(),
             artifact_id=uuid4(),
@@ -1297,8 +1304,10 @@ async def test_platform_tool_proxy_grant_transient_status_retry_exhaustion_maps_
             assignment_token=_ASSIGNMENT_TOKEN,
         )
 
+    assert delays == [0.25, 1.0]
     assert exc_info.value.status_code == 503
     assert exc_info.value.error_code == "platform_tool_proxy_grant_failed"
+    assert len({request.content for request in requests}) == 1
     assert [request.url.path for request in requests] == [
         "/v1/platform-tool-proxy/grants",
         "/v1/platform-tool-proxy/grants",
@@ -1307,14 +1316,25 @@ async def test_platform_tool_proxy_grant_transient_status_retry_exhaustion_maps_
 
 
 @pytest.mark.anyio("asyncio")
-async def test_platform_tool_proxy_grant_does_not_retry_deterministic_response() -> None:
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (403, "platform_tool_proxy_denied", "platform_tool_proxy_denied"),
+        (403, "not_a_validator", "platform_tool_proxy_denied"),
+        (401, "invalid_signature", "platform_tool_proxy_denied"),
+        (403, "forbidden", "platform_tool_proxy_grant_failed"),
+        (400, "platform_tool_proxy_grant_failed", "platform_tool_proxy_grant_failed"),
+        (503, "platform_tool_proxy_denied", "platform_tool_proxy_denied"),
+    ],
+)
+async def test_platform_tool_proxy_grant_does_not_retry_deterministic_response(status, code, expected) -> None:
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(
-            status_code=403,
-            json={"error_code": "platform_tool_proxy_denied", "message": "grant denied"},
+            status_code=status,
+            json={"error_code": code, "message": "grant denied"},
         )
 
     client = AsyncPlatformToolProxyPlatformClient(
@@ -1334,7 +1354,8 @@ async def test_platform_tool_proxy_grant_does_not_retry_deterministic_response()
             assignment_token=_ASSIGNMENT_TOKEN,
         )
 
-    assert exc_info.value.error_code == "platform_tool_proxy_denied"
+    assert exc_info.value.error_code == expected
+    assert not isinstance(exc_info.value, PlatformToolProxyGrantExhaustedError)
     assert len(requests) == 1
 
 

@@ -2901,3 +2901,33 @@ async def test_platform_work_worker_defers_owner_registration_during_recovery_he
     assert register_owner_flags == [False, True]
 
 
+
+
+async def test_exhausted_grant_is_submitted_without_closing_group_or_dropping_queued_sibling() -> None:
+    batch_id, artifact = uuid4(), _artifact(uid=1)
+    group = _assigned_group(artifact_id=artifact.artifact_id)
+    failed = _assignment(batch_id=batch_id, artifact=artifact, task=_task("grant"), attempt_number=2)
+    sibling = _assignment(batch_id=batch_id, artifact=artifact, task=_task("queued"))
+    group.mark_dispatch_ready()
+    group.put_nowait(failed)
+    group.put_nowait(sibling)
+    claim = await group.claim_for_dispatch()
+    session_id = uuid4()
+    claim.mark_started(session_id)
+    failure = _platform_result(assignment=failed, validator_session_id=session_id)
+    failure = failure.model_copy(update={"terminal_attempt": failure.terminal_attempt.model_copy(update={
+        "status": MinerTaskAttemptStatus.FAILED,
+        "error_code": "platform_tool_proxy_grant_failed",
+        "error_summary_code": "platform_tool_proxy_grant_failed",
+        "terminal_effect": MinerTaskAttemptTerminalEffect.ATTEMPT_FAILURE,
+    })})
+    group.result_queue.put_nowait(failure)
+    worker = PlatformWorkWorker(
+        platform=object(),  # type: ignore[arg-type]
+        execute_artifact_assignments=_unexpected_execute_artifact_assignments,
+        target_concurrency=2, max_active_artifacts=1,
+    )
+    worker._collect_results_for_group(group)
+    assert worker._results_pending_submission == [failure]
+    assert not group.close_requested.is_set()
+    assert group.claim_nowait_for_dispatch().assignment == sibling

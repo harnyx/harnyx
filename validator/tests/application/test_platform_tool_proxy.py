@@ -17,6 +17,8 @@ from harnyx_validator.application.platform_tool_proxy import (
 from harnyx_validator.application.ports.platform import (
     PlatformToolProxyControlError,
     PlatformToolProxyGrant,
+    PlatformToolProxyGrantExhaustedError,
+    PlatformToolProxyInvocationError,
     PlatformToolProxyTokenExpiredError,
     PlatformToolProxyToolResult,
 )
@@ -688,3 +690,113 @@ async def test_hosted_decision_failure_preserves_prior_actual_total(failure: str
         else ToolCallOutcome.INTERNAL_ERROR
     )
     assert requests == (1 if local_rejection else 2)
+
+
+@pytest.mark.parametrize("denied", [False, True])
+async def test_upload_failure_and_waiting_tool_share_grant_state(denied: bool) -> None:
+    from unittest.mock import Mock
+
+    session_id = uuid4()
+    scopes = PlatformToolProxyScopeRegistry()
+    phase = _RecordingPhaseRecorder()
+    scopes.register_session(
+        session_id=session_id, batch_id=uuid4(), task_id=uuid4(), artifact_id=uuid4(),
+        assignment_token=_ASSIGNMENT_TOKEN, phase_recorder=phase,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Platform(_RecordingPlatformToolProxyPlatform):
+        async def create_platform_tool_proxy_grant(self, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+                if denied:
+                    raise PlatformToolProxyInvocationError(
+                        status_code=403, error_code="platform_tool_proxy_denied", message="denied",
+                    )
+                raise PlatformToolProxyGrantExhaustedError(status_code=503, message="temporary")
+            failure = scopes.require_session(session_id).grant_failure
+            assert failure is not None and failure.transient is not denied
+            return await super().create_platform_tool_proxy_grant(**kwargs)
+
+    platform = Platform(calls=[], grants=[])
+    invoker = PlatformToolProxyProxyToolInvoker(
+        local_invoker=_RecordingLocalInvoker(), platform_tool_proxy_platform=platform, scopes=scopes,
+    )
+    upload = asyncio.create_task(invoker.upload_image(Mock(session_id=session_id), Mock(), Mock()))
+    await entered.wait()
+    tool = asyncio.create_task(invoker.invoke(
+        "search_web", args=(), kwargs={},
+        context=ToolInvocationContext(session_id=session_id, receipt_id="second", uid=1, active_attempt=1),
+    ))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(PlatformToolProxyInvocationError):
+        await upload
+    await tool
+    assert len(platform.calls) == 1
+    assert phase.phase == "entrypoint_invocation"
+    failure = scopes.require_session(session_id).grant_failure
+    if denied:
+        assert failure is not None and failure.error_code == "platform_tool_proxy_denied"
+    else:
+        assert failure is None
+
+
+async def test_expired_attempt_never_starts_grant_request() -> None:
+    session_id = uuid4()
+    scopes = PlatformToolProxyScopeRegistry()
+    scopes.register_session(
+        session_id=session_id, batch_id=uuid4(), task_id=uuid4(), artifact_id=uuid4(),
+        assignment_token=_ASSIGNMENT_TOKEN, deadline=asyncio.get_running_loop().time(),
+    )
+    platform = _RecordingPlatformToolProxyPlatform(calls=[], grants=[])
+    invoker = PlatformToolProxyProxyToolInvoker(
+        local_invoker=_RecordingLocalInvoker(), platform_tool_proxy_platform=platform, scopes=scopes,
+    )
+    with pytest.raises(PlatformToolProxyGrantExhaustedError):
+        await invoker.invoke(
+            "search_web", args=(), kwargs={},
+            context=ToolInvocationContext(session_id=session_id, receipt_id="expired", uid=1, active_attempt=1),
+        )
+    assert not platform.grants and not platform.calls
+    assert scopes.require_session(session_id).grant_failure.transient
+
+
+async def test_attempt_deadline_cancels_grant_backoff_and_restores_phase() -> None:
+    import bittensor as bt
+    import httpx
+
+    from harnyx_validator.infrastructure.tools.platform_client import AsyncPlatformToolProxyPlatformClient
+
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(429)
+
+    client = AsyncPlatformToolProxyPlatformClient(
+        base_url="https://mock.local", hotkey=bt.Keypair.create_from_uri("//Alice"),
+        transport=httpx.MockTransport(handler),
+    )
+    phase = _RecordingPhaseRecorder()
+    scopes = PlatformToolProxyScopeRegistry()
+    session_id = uuid4()
+    scopes.register_session(
+        session_id=session_id, batch_id=uuid4(), task_id=uuid4(), artifact_id=uuid4(),
+        assignment_token=_ASSIGNMENT_TOKEN, deadline=asyncio.get_running_loop().time() + 0.1, phase_recorder=phase,
+    )
+    proxy = PlatformToolProxyProxyToolInvoker(
+        local_invoker=_RecordingLocalInvoker(), platform_tool_proxy_platform=client, scopes=scopes,
+    )
+    try:
+        with pytest.raises(PlatformToolProxyGrantExhaustedError):
+            await proxy.invoke(
+                "search_web", args=(), kwargs={},
+                context=ToolInvocationContext(session_id=session_id, receipt_id="deadline", uid=1, active_attempt=1),
+            )
+    finally:
+        await client.aclose()
+    assert len(requests) == 1
+    assert phase.phase == "entrypoint_invocation"
+    assert scopes.grant_failure(session_id).transient

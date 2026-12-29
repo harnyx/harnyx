@@ -16,8 +16,10 @@ from harnyx_commons.endpoint_execution import (
     EndpointResponseReport,
     EndpointStartReport,
 )
+from harnyx_commons.errors import ToolInvocationRejectedError
 from harnyx_commons.json_types import JsonObject, JsonValue
 from harnyx_commons.rating_competition import RatingJudgment, RatingWorkPage
+from harnyx_commons.tools.provider_billing import ProviderBillingMetadata
 from harnyx_commons.tools.types import ToolName
 from harnyx_miner_sdk.endpoint_protocol import EndpointCallbackAcknowledgement, EndpointDelegation
 from harnyx_miner_sdk.tools.image_models import ImageReference, ImageUploadRequest
@@ -160,6 +162,24 @@ class PlatformImageUploadRejectedError(ValueError):
     """The image upload request or body was rejected as invalid."""
 
 
+class PlatformToolProxyInvocationError(ToolInvocationRejectedError):
+    """Raised when platform-tool-proxy rejects a tool invocation for non-provider reasons."""
+
+    def __init__(
+        self, *, status_code: int, error_code: str | None, message: str, billing: ProviderBillingMetadata | None = None
+    ) -> None:
+        super().__init__(message, billing=billing)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+class PlatformToolProxyGrantExhaustedError(PlatformToolProxyInvocationError):
+    """Transient grant requests exhausted their retry or time budget."""
+
+    def __init__(self, *, status_code: int, message: str) -> None:
+        super().__init__(status_code=status_code, error_code="platform_tool_proxy_grant_failed", message=message)
+
+
 class PlatformToolProxyControlError(PermissionError):
     """Raised when validator-local proxy control state denies invocation."""
 
@@ -209,6 +229,8 @@ __all__ = [
     "ChampionWeights",
     "PlatformToolProxyControlError",
     "PlatformToolProxyGrant",
+    "PlatformToolProxyGrantExhaustedError",
+    "PlatformToolProxyInvocationError",
     "PlatformToolProxyTokenExpiredError",
     "PlatformToolProxyToolResult",
     "PlatformTaskAttemptIdentity",

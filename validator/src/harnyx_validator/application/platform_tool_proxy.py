@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from threading import Lock
 from uuid import UUID
 
+from harnyx_commons.domain.miner_task import MinerTaskErrorCode
 from harnyx_commons.domain.session import Session
 from harnyx_commons.json_types import JsonValue
 from harnyx_commons.platform_tool_proxy import PLATFORM_TOOL_PROXY_EXECUTE_TRANSPORT_TIMEOUT_SECONDS
@@ -22,6 +23,8 @@ from harnyx_miner_sdk.tools.image_models import ImageReference, ImageUploadReque
 from harnyx_validator.application.assigned_work import PhaseRecorder
 from harnyx_validator.application.ports.platform import (
     PlatformToolProxyControlError,
+    PlatformToolProxyGrantExhaustedError,
+    PlatformToolProxyInvocationError,
     PlatformToolProxyPlatformPort,
     PlatformToolProxyTokenExpiredError,
 )
@@ -34,6 +37,14 @@ class PlatformToolProxyAttemptGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class PlatformToolProxyControlFailure:
+    error_code: MinerTaskErrorCode
+    occurred_at: datetime
+    exception_type: str | None
+    transient: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PlatformToolProxySessionScope:
     batch_id: UUID
     artifact_id: UUID
@@ -42,6 +53,8 @@ class PlatformToolProxySessionScope:
     assignment_token: str
     phase_recorder: PhaseRecorder | None
     grants_by_attempt: Mapping[int, PlatformToolProxyAttemptGrant]
+    deadline: float | None = None
+    grant_failure: PlatformToolProxyControlFailure | None = None
 
 
 @dataclass(slots=True)
@@ -75,6 +88,7 @@ class PlatformToolProxyScopeRegistry:
         assignment_token: str,
         attempt_number: int = 1,
         phase_recorder: PhaseRecorder | None = None,
+        deadline: float | None = None,
     ) -> None:
         with self._lock:
             self._session_scopes[session_id] = PlatformToolProxySessionScope(
@@ -85,6 +99,7 @@ class PlatformToolProxyScopeRegistry:
                 assignment_token=assignment_token,
                 phase_recorder=phase_recorder,
                 grants_by_attempt={},
+                deadline=deadline,
             )
 
     def clear_session(self, session_id: UUID) -> None:
@@ -100,6 +115,29 @@ class PlatformToolProxyScopeRegistry:
             raise PlatformToolProxyControlError("platform tool proxy scope is not registered for session")
         return scope
 
+    def grant_failure(self, session_id: UUID) -> PlatformToolProxyControlFailure | None:
+        with self._lock:
+            scope = self._session_scopes.get(session_id)
+            return scope.grant_failure if scope is not None else None
+
+    def record_grant_failure(
+        self, session_id: UUID, attempt_number: int,
+        exc: PlatformToolProxyInvocationError | PlatformToolProxyControlError,
+    ) -> None:
+        with self._lock:
+            scope = self._session_scopes.get(session_id)
+            if scope is None or scope.attempt_number != attempt_number:
+                return
+            if scope.grant_failure is not None and not scope.grant_failure.transient:
+                return
+            failure = PlatformToolProxyControlFailure(
+                error_code=MinerTaskErrorCode(exc.error_code or MinerTaskErrorCode.PLATFORM_TOOL_PROXY_GRANT_FAILED),
+                occurred_at=datetime.now(UTC),
+                exception_type=type(exc).__name__,
+                transient=isinstance(exc, PlatformToolProxyGrantExhaustedError),
+            )
+            self._session_scopes[session_id] = replace(scope, grant_failure=failure)
+
     def store_session_grant(
         self,
         *,
@@ -113,19 +151,15 @@ class PlatformToolProxyScopeRegistry:
             if scope is None:
                 raise PlatformToolProxyControlError("platform tool proxy scope is not registered for session")
             attempt_grant = PlatformToolProxyAttemptGrant(token=token, expires_at=expires_at)
-            updated = PlatformToolProxySessionScope(
-                batch_id=scope.batch_id,
-                artifact_id=scope.artifact_id,
-                task_id=scope.task_id,
-                attempt_number=scope.attempt_number,
-                assignment_token=scope.assignment_token,
-                phase_recorder=scope.phase_recorder,
-                grants_by_attempt={
-                    **scope.grants_by_attempt,
-                    attempt_number: attempt_grant,
-                },
+            if scope.attempt_number != attempt_number:
+                raise PlatformToolProxyControlError("platform tool proxy attempt changed during grant acquisition")
+            failure = scope.grant_failure
+            if failure is not None and failure.transient and token.strip() and not _grant_expired(expires_at):
+                failure = None
+            self._session_scopes[session_id] = replace(
+                scope, grants_by_attempt={**scope.grants_by_attempt, attempt_number: attempt_grant},
+                grant_failure=failure,
             )
-            self._session_scopes[session_id] = updated
             return attempt_grant
 
     def grant_lock(self, session_id: UUID, attempt_number: int) -> asyncio.Lock:
@@ -159,32 +193,54 @@ class PlatformToolProxyProxyToolInvoker(ToolInvoker):
         if attempt_grant is None:
             async with self._scopes.grant_lock(session_id, attempt_number):
                 scope = self._scopes.require_session(session_id)
+                if scope.attempt_number != attempt_number:
+                    raise PlatformToolProxyControlError("platform tool proxy attempt changed before grant acquisition")
                 attempt_grant = scope.grants_by_attempt.get(attempt_number)
                 if attempt_grant is None:
-                    previous_phase: str | None = None
-                    if scope.phase_recorder is not None:
-                        previous_phase = scope.phase_recorder.mark("platform_tool_proxy_grant_create")
-                    grant = await self._platform.create_platform_tool_proxy_grant(
-                        batch_id=scope.batch_id,
-                        artifact_id=scope.artifact_id,
-                        task_id=scope.task_id,
-                        validator_session_id=session_id,
-                        attempt_number=attempt_number,
-                        assignment_token=scope.assignment_token,
-                    )
-                    attempt_grant = self._scopes.store_session_grant(
-                        session_id=session_id,
-                        attempt_number=attempt_number,
-                        token=grant.token,
-                        expires_at=grant.expires_at,
-                    )
-                    if scope.phase_recorder is not None and previous_phase is not None:
-                        scope.phase_recorder.mark(previous_phase)
-        if attempt_grant is None:
-            raise PlatformToolProxyControlError("platform tool proxy token is not registered for session")
+                    attempt_grant = await self._create_grant(session_id, scope)
         if _grant_expired(attempt_grant.expires_at):
-            raise PlatformToolProxyTokenExpiredError("platform tool proxy token expired for session")
+            expired = PlatformToolProxyTokenExpiredError("platform tool proxy token expired for session")
+            self._scopes.record_grant_failure(session_id, attempt_number, expired)
+            raise expired
         return scope, attempt_grant
+
+    async def _create_grant(
+        self, session_id: UUID, scope: PlatformToolProxySessionScope,
+    ) -> PlatformToolProxyAttemptGrant:
+        attempt_number = scope.attempt_number
+        previous_phase: str | None = None
+        if scope.phase_recorder is not None:
+            previous_phase = scope.phase_recorder.mark("platform_tool_proxy_grant_create")
+        try:
+            if scope.deadline is not None and scope.deadline <= asyncio.get_running_loop().time():
+                raise TimeoutError
+            async with asyncio.timeout_at(scope.deadline):
+                grant = await self._platform.create_platform_tool_proxy_grant(
+                    batch_id=scope.batch_id,
+                    artifact_id=scope.artifact_id,
+                    task_id=scope.task_id,
+                    validator_session_id=session_id,
+                    attempt_number=attempt_number,
+                    assignment_token=scope.assignment_token,
+                )
+            return self._scopes.store_session_grant(
+                session_id=session_id,
+                attempt_number=attempt_number,
+                token=grant.token,
+                expires_at=grant.expires_at,
+            )
+        except TimeoutError as exc:
+            exhausted = PlatformToolProxyGrantExhaustedError(
+                status_code=0, message="platform tool proxy grant deadline expired",
+            )
+            self._scopes.record_grant_failure(session_id, attempt_number, exhausted)
+            raise exhausted from exc
+        except (PlatformToolProxyInvocationError, PlatformToolProxyControlError) as exc:
+            self._scopes.record_grant_failure(session_id, attempt_number, exc)
+            raise
+        finally:
+            if scope.phase_recorder is not None and previous_phase is not None:
+                scope.phase_recorder.mark(previous_phase)
 
     async def upload_image(
         self, session: Session, request: ImageUploadRequest, body: AsyncIterator[bytes],
@@ -260,6 +316,7 @@ def _grant_expired(expires_at: datetime) -> bool:
 __all__ = [
     "PLATFORM_TOOL_PROXY_EXECUTE_TRANSPORT_TIMEOUT_SECONDS",
     "PlatformToolProxyAttemptGrant",
+    "PlatformToolProxyControlFailure",
     "PlatformToolProxyProxyToolInvoker",
     "PlatformToolProxyScopeRegistry",
     "PlatformToolProxySessionScope",

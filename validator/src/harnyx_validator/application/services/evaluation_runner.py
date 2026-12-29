@@ -83,7 +83,10 @@ from harnyx_validator.application.invoke_entrypoint import (
     MinerResponseValidationError,
     SandboxInvocationError,
 )
-from harnyx_validator.application.platform_tool_proxy import PlatformToolProxyScopeRegistry
+from harnyx_validator.application.platform_tool_proxy import (
+    PlatformToolProxyControlFailure,
+    PlatformToolProxyScopeRegistry,
+)
 from harnyx_validator.application.ports.evaluation_record import EvaluationRecordPort
 from harnyx_validator.application.ports.progress import ProgressRecorder
 from harnyx_validator.application.ports.subtensor import SubtensorClientPort
@@ -100,12 +103,6 @@ TaskSessionLimiter = AbstractAsyncContextManager[None]
 logger = logging.getLogger("harnyx_validator.scheduler")
 measurement_logger = logging.getLogger("harnyx_validator.measurement")
 LOCAL_RETRY_ATTEMPTS = 2
-VALIDATOR_OWNED_PLATFORM_TOOL_PROXY_CONTROL_ERROR_CODES = frozenset(
-    {
-        "platform_tool_proxy_denied",
-        "platform_tool_proxy_grant_failed",
-    }
-)
 
 
 @asynccontextmanager
@@ -173,6 +170,7 @@ class TaskAttemptDecision:
     retry_exc: Exception | None = None
     timeout_exc: SandboxInvocationError | None = None
     validator_failure: ValidatorBatchFailedError | None = None
+    grant_exhausted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,14 +179,6 @@ class _AssignedTaskFinalization:
     local_submission: MinerTaskRunSubmission | None
     terminal_outcome: str
     error_code: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _PlatformToolProxyControlFailure:
-    error_code: MinerTaskErrorCode
-    error_message: str
-    occurred_at: datetime
-    exception_type: str | None = None
 
 
 class ValidatorBatchFailedError(RuntimeError):
@@ -366,6 +356,7 @@ class _AssignedAttemptStartContext:
                 attempt_number=assignment.attempt_number,
                 assignment_token=assignment.assignment_token,
                 phase_recorder=self.lifecycle.phase_recorder,
+                admission=self.lifecycle.admission,
             )
             self.lifecycle.issued = issued
             issued = self.lifecycle.runner._begin_session_attempt(issued.session.session_id)
@@ -1832,30 +1823,7 @@ class EvaluationRunner:
         except SandboxInvocationError as exc:
             if exc.completed_at is not None:
                 self._execution_ends_by_session[issued.session.session_id] = exc.completed_at
-            timeout_decision = self._platform_tool_proxy_timeout_decision(
-                batch_id=batch_id,
-                artifact=artifact,
-                task=task,
-                session_id=issued.session.session_id,
-                exc=exc,
-                final_attempt=final_attempt,
-            )
-            if timeout_decision is not None:
-                return timeout_decision
-            if is_timeout_sandbox_invocation(
-                status_code=exc.status_code,
-                detail_exception=exc.detail_exception,
-            ):
-                return _review_timeout_decision(exc)
-            control_failure_decision = self._platform_tool_proxy_control_failure_decision(
-                artifact=artifact,
-                task=task,
-                session_id=issued.session.session_id,
-            )
-            if control_failure_decision is not None:
-                return control_failure_decision
-            self._consume_provider_failures(issued.session.session_id)
-            return self._non_timeout_failure_decision(
+            return self._sandbox_invocation_failure_decision(
                 batch_id=batch_id,
                 artifact=artifact,
                 task=task,
@@ -1974,30 +1942,7 @@ class EvaluationRunner:
         except SandboxInvocationError as exc:
             if exc.completed_at is not None:
                 self._execution_ends_by_session[issued.session.session_id] = exc.completed_at
-            timeout_decision = self._platform_tool_proxy_timeout_decision(
-                batch_id=batch_id,
-                artifact=artifact,
-                task=task,
-                session_id=issued.session.session_id,
-                exc=exc,
-                final_attempt=final_attempt,
-            )
-            if timeout_decision is not None:
-                return timeout_decision
-            if is_timeout_sandbox_invocation(
-                status_code=exc.status_code,
-                detail_exception=exc.detail_exception,
-            ):
-                return _review_timeout_decision(exc)
-            control_failure_decision = self._platform_tool_proxy_control_failure_decision(
-                artifact=artifact,
-                task=task,
-                session_id=issued.session.session_id,
-            )
-            if control_failure_decision is not None:
-                return control_failure_decision
-            self._consume_provider_failures(issued.session.session_id)
-            return self._non_timeout_failure_decision(
+            return self._sandbox_invocation_failure_decision(
                 batch_id=batch_id,
                 artifact=artifact,
                 task=task,
@@ -2518,6 +2463,52 @@ class EvaluationRunner:
             attempt_execution_log=current_attempt_receipts,
         )
 
+    def _sandbox_invocation_failure_decision(
+        self,
+        *,
+        batch_id: UUID,
+        artifact: ScriptArtifactSpec,
+        task: MinerTaskExecutionInput,
+        session_id: UUID,
+        exc: SandboxInvocationError,
+        final_attempt: bool,
+    ) -> TaskAttemptDecision:
+        if self._platform_tool_proxy_scopes is not None:
+            failure = self._platform_tool_proxy_scopes.grant_failure(session_id)
+            if failure is not None:
+                return self._control_failure_decision(artifact=artifact, task=task, failure=failure)
+        timeout_decision = self._platform_tool_proxy_timeout_decision(
+            batch_id=batch_id,
+            artifact=artifact,
+            task=task,
+            session_id=session_id,
+            exc=exc,
+            final_attempt=final_attempt,
+        )
+        if timeout_decision is not None:
+            return timeout_decision
+        if is_timeout_sandbox_invocation(
+            status_code=exc.status_code,
+            detail_exception=exc.detail_exception,
+        ):
+            return _review_timeout_decision(exc)
+        control_failure_decision = self._platform_tool_proxy_control_failure_decision(
+            artifact=artifact,
+            task=task,
+            session_id=session_id,
+        )
+        if control_failure_decision is not None:
+            return control_failure_decision
+        self._consume_provider_failures(session_id)
+        return self._non_timeout_failure_decision(
+            batch_id=batch_id,
+            artifact=artifact,
+            task=task,
+            session_id=session_id,
+            exc=exc,
+            final_attempt=final_attempt,
+        )
+
     def _platform_tool_proxy_timeout_decision(
         self,
         *,
@@ -2743,6 +2734,15 @@ class EvaluationRunner:
         failure = self._latest_platform_tool_proxy_control_failure(session_id)
         if failure is None:
             return None
+        return self._control_failure_decision(artifact=artifact, task=task, failure=failure)
+
+    @staticmethod
+    def _control_failure_decision(
+        *,
+        artifact: ScriptArtifactSpec,
+        task: MinerTaskExecutionInput,
+        failure: PlatformToolProxyControlFailure,
+    ) -> TaskAttemptDecision:
         message = f"platform tool proxy control failure: {failure.error_code}"
         return _validator_batch_failure_decision(
             ValidatorBatchFailedError(
@@ -2757,13 +2757,19 @@ class EvaluationRunner:
                     uid=artifact.uid,
                     exception_type=failure.exception_type,
                 ),
-            )
+            ),
+            grant_exhausted=failure.transient,
         )
 
     def _latest_platform_tool_proxy_control_failure(
         self,
         session_id: UUID,
-    ) -> _PlatformToolProxyControlFailure | None:
+    ) -> PlatformToolProxyControlFailure | None:
+        if self._platform_tool_proxy_scopes is not None:
+            failure = self._platform_tool_proxy_scopes.grant_failure(session_id)
+            if failure is not None:
+                return failure
+        # Execute can independently deny a cached token. Grant receipts are diagnostic only.
         for receipt in reversed(tuple(self._receipts.for_session(session_id))):
             extra = receipt.details.extra
             if extra is None:
@@ -2771,13 +2777,11 @@ class EvaluationRunner:
             if is_platform_tool_proxy_timeout_receipt(receipt):
                 continue
             error_code = extra.get("platform_tool_proxy_error_code")
-            if error_code not in VALIDATOR_OWNED_PLATFORM_TOOL_PROXY_CONTROL_ERROR_CODES:
+            if error_code != MinerTaskErrorCode.PLATFORM_TOOL_PROXY_DENIED:
                 continue
-            error_message = extra.get("error_message") or f"platform tool proxy error: {error_code}"
             occurred_at = receipt.details.execution.finished_at if receipt.details.execution is not None else None
-            return _PlatformToolProxyControlFailure(
+            return PlatformToolProxyControlFailure(
                 error_code=MinerTaskErrorCode(error_code),
-                error_message=error_message,
                 occurred_at=occurred_at or self._clock(),
                 exception_type=extra.get("error_type"),
             )
@@ -2924,7 +2928,7 @@ class EvaluationRunner:
             delivery_failure_detail = None
             if retry_decision is MinerTaskAttemptRetryDecision.WILL_RETRY:
                 terminal_effect = None
-            elif is_delivery_disqualifying:
+            elif is_delivery_disqualifying and not decision.grant_exhausted:
                 terminal_effect = MinerTaskAttemptTerminalEffect.DELIVERY_FAILURE
                 delivery_failure_detail = validator_failure.failure_detail
             else:
@@ -3157,6 +3161,7 @@ class EvaluationRunner:
         attempt_number: int = 1,
         assignment_token: str | None = None,
         phase_recorder: PhaseRecorder | None = None,
+        admission: SandboxAdmission | None = None,
     ) -> SessionIssued:
         issued_at = self._clock()
         expires_at = issued_at + self._config.session_ttl_for(task)
@@ -3181,6 +3186,9 @@ class EvaluationRunner:
                 and assignment_token is not None
                 and self._platform_tool_proxy_scopes is not None
             ):
+                remaining = self._config.execution_limit_for(task)
+                if admission is not None:
+                    remaining = min(remaining, admission.deadline_monotonic_ns / 1e9 - time.monotonic())
                 self._platform_tool_proxy_scopes.register_session(
                     batch_id=batch_id,
                     session_id=issued.session.session_id,
@@ -3189,6 +3197,7 @@ class EvaluationRunner:
                     assignment_token=assignment_token,
                     attempt_number=attempt_number,
                     phase_recorder=phase_recorder,
+                    deadline=asyncio.get_running_loop().time() + remaining,
                 )
         except Exception as exc:
             try:
@@ -3307,10 +3316,13 @@ def _review_timeout_decision(
 
 def _validator_batch_failure_decision(
     validator_failure: ValidatorBatchFailedError,
+    *,
+    grant_exhausted: bool = False,
 ) -> TaskAttemptDecision:
     return TaskAttemptDecision(
         kind=AttemptControlKind.VALIDATOR_BATCH_FAILURE,
         validator_failure=validator_failure,
+        grant_exhausted=grant_exhausted,
     )
 
 

@@ -81,6 +81,8 @@ from harnyx_validator.application.ports.platform import (
     PlatformTaskAttemptIdentity,
     PlatformTaskResultAcknowledgement,
     PlatformToolProxyGrant,
+    PlatformToolProxyGrantExhaustedError,
+    PlatformToolProxyInvocationError,
     PlatformToolProxyPlatformPort,
     PlatformToolProxyToolResult,
     PlatformWeightsUnavailableError,
@@ -109,17 +111,6 @@ class PlatformClientError(RuntimeError):
     def __init__(self, *, status_code: int | None, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-class PlatformToolProxyInvocationError(ToolInvocationRejectedError):
-    """Raised when platform-tool-proxy rejects a tool invocation for non-provider reasons."""
-
-    def __init__(
-        self, *, status_code: int, error_code: str | None, message: str, billing: ProviderBillingMetadata | None = None
-    ) -> None:
-        super().__init__(message, billing=billing)
-        self.status_code = status_code
-        self.error_code = error_code
 
 
 class PlatformToolProxyInterruptedError(ToolInvocationRejectedError):
@@ -660,11 +651,10 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
         }
         response = await self._post_grant_with_transient_retry(path, body, headers)
         if response.status_code != httpx.codes.OK:
-            error_code = _platform_error_code(response)
-            if error_code == "platform_tool_proxy_denied":
+            if _is_grant_denial(response):
                 raise PlatformToolProxyInvocationError(
                     status_code=response.status_code,
-                    error_code=error_code,
+                    error_code="platform_tool_proxy_denied",
                     message=_platform_error_message(response) or "platform tool proxy grant denied",
                 )
             raise PlatformToolProxyInvocationError(
@@ -688,7 +678,7 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
             )
         token = payload.get("token")
         expires_at = payload.get("expires_at")
-        if not isinstance(token, str) or not isinstance(expires_at, str):
+        if not isinstance(token, str) or not token.strip() or not isinstance(expires_at, str):
             raise PlatformToolProxyInvocationError(
                 status_code=response.status_code,
                 error_code="platform_tool_proxy_grant_failed",
@@ -696,6 +686,8 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
             )
         try:
             parsed_expires_at = datetime.fromisoformat(expires_at)
+            if parsed_expires_at.tzinfo is None:
+                raise ValueError("missing grant timezone")
         except ValueError as exc:
             raise PlatformToolProxyInvocationError(
                 status_code=response.status_code,
@@ -719,15 +711,24 @@ class AsyncPlatformToolProxyPlatformClient(PlatformToolProxyPlatformPort):
             try:
                 response = await self._client.post(path, content=body, headers=headers)
             except httpx.HTTPError as exc:
-                if not _is_retryable_grant_http_error(exc) or not retry_remaining:
+                if not _is_retryable_grant_http_error(exc):
                     raise PlatformToolProxyInvocationError(
                         status_code=0,
                         error_code="platform_tool_proxy_grant_failed",
                         message="platform tool proxy grant request failed",
                     ) from exc
+                if not retry_remaining:
+                    raise PlatformToolProxyGrantExhaustedError(
+                        status_code=0, message="platform tool proxy grant request failed",
+                    ) from exc
                 await asyncio.sleep(self.grant_retry_delays_seconds[attempt_index])
                 continue
-            if _is_transient_platform_tool_proxy_grant_response(response) and retry_remaining:
+            if _is_transient_platform_tool_proxy_grant_response(response):
+                if not retry_remaining:
+                    raise PlatformToolProxyGrantExhaustedError(
+                        status_code=response.status_code,
+                        message=_platform_error_message(response) or "platform tool proxy grant failed",
+                    )
                 await asyncio.sleep(self.grant_retry_delays_seconds[attempt_index])
                 continue
             return response
@@ -1312,8 +1313,16 @@ def _is_retryable_grant_http_error(exc: httpx.HTTPError) -> bool:
     )
 
 
+def _is_grant_denial(response: httpx.Response) -> bool:
+    return response.status_code == 401 or _platform_error_code(response) in {
+        "platform_tool_proxy_denied", "unknown_hotkey", "not_a_validator", "not_owner", "caller_not_allowed",
+        "missing_authorization", "invalid_authorization_header", "invalid_signature_hex", "invalid_signature_length",
+        "invalid_signature", "invalid_ss58",
+    }
+
+
 def _is_transient_platform_tool_proxy_grant_response(response: httpx.Response) -> bool:
-    if _platform_error_code(response) == "platform_tool_proxy_denied":
+    if _is_grant_denial(response):
         return False
     return response.status_code == 429 or 500 <= response.status_code <= 599
 

@@ -42,6 +42,7 @@ from harnyx_commons.infrastructure.state.token_registry import InMemoryTokenRegi
 from harnyx_commons.llm.provider import LlmRetryExhaustedError
 from harnyx_commons.sandbox.client import SandboxClient, SandboxInvokeError
 from harnyx_commons.sandbox.docker import HttpSandboxClient
+from harnyx_commons.tools.executor import ToolInvocationContext
 from harnyx_commons.tools.types import ToolName
 from harnyx_miner_sdk.sandbox_protocol import SandboxAdmission
 from harnyx_validator.application.assigned_work import QueueStopReason
@@ -67,8 +68,17 @@ from harnyx_validator.application.invoke_entrypoint import (
     EntrypointInvoker,
     SandboxInvocationError,
 )
-from harnyx_validator.application.platform_tool_proxy import PlatformToolProxyScopeRegistry
-from harnyx_validator.application.ports.platform import PlatformToolProxyControlError
+from harnyx_validator.application.platform_tool_proxy import (
+    PlatformToolProxyProxyToolInvoker,
+    PlatformToolProxyScopeRegistry,
+)
+from harnyx_validator.application.ports.platform import (
+    PlatformToolProxyControlError,
+    PlatformToolProxyGrant,
+    PlatformToolProxyGrantExhaustedError,
+    PlatformToolProxyInvocationError,
+    PlatformToolProxyToolResult,
+)
 from harnyx_validator.application.ports.subtensor import ValidatorNodeInfo
 from harnyx_validator.application.scheduler import SchedulerConfig
 from harnyx_validator.application.services.evaluation_runner import (
@@ -850,12 +860,22 @@ async def test_evaluation_runner_exhausted_validator_failure_fails_delivery(
     assert result.terminal_attempt.delivery_failure_detail is not None
 
 
-async def test_evaluation_runner_assigned_proxy_grant_failure_closes_delivery_with_exact_code(
+async def test_evaluation_runner_assigned_deterministic_grant_failure_closes_delivery_with_exact_code(
     tmp_path: Path,
 ) -> None:
     """Prevent a known proxy-control failure from becoming an unexpected attempt failure."""
 
-    runner, batch_id, artifact, task, session_registry, receipt_log, _, _ = _assigned_task_test_context(tmp_path)
+    runner, batch_id, artifact, task, _, _, _, _ = _assigned_task_test_context(tmp_path)
+    scopes = PlatformToolProxyScopeRegistry()
+    runner._platform_tool_proxy_scopes = scopes
+
+    class RejectedGrant:
+        async def execute(self, request, **kwargs):
+            scopes.record_grant_failure(request.session_id, 1, PlatformToolProxyInvocationError(
+                status_code=400, error_code="platform_tool_proxy_grant_failed", message="invalid assignment",
+            ))
+            return _successful_execution(request)
+
     assignment = MinerTaskWorkAssignment(
         batch_id=batch_id,
         artifact=artifact,
@@ -872,15 +892,7 @@ async def test_evaluation_runner_assigned_proxy_grant_failure_closes_delivery_wi
         initial_assignments=(assignment,),
         assigned_work=_AssignedWork(),
         result_queue=result_queue,
-        orchestrator=cast(
-            TaskRunOrchestrator,
-            _PlatformToolProxyReceiptOrchestrator(
-                sessions=session_registry,
-                receipt_log=receipt_log,
-                error_code="platform_tool_proxy_grant_failed",
-                caught_by_miner=True,
-            ),
-        ),
+        orchestrator=cast(TaskRunOrchestrator, RejectedGrant()),
         expected_result_count=1,
     )
 
@@ -4105,17 +4117,8 @@ async def test_evaluation_runner_keeps_valid_response_when_provider_failure_stay
     )
 
 
-@pytest.mark.parametrize(
-    "error_code",
-    [
-        "platform_tool_proxy_denied",
-        "platform_tool_proxy_grant_failed",
-    ],
-)
-async def test_evaluation_runner_platform_proxy_control_categories_fail_validator(
-    tmp_path: Path,
-    error_code: str,
-) -> None:
+async def test_evaluation_runner_platform_proxy_denial_fails_validator(tmp_path: Path) -> None:
+    error_code = "platform_tool_proxy_denied"
     subtensor = FakeSubtensorClient()
     subtensor.validator_metadata = ValidatorNodeInfo(uid=41, version_key=None)
     session_registry = FakeSessionRegistry()
@@ -6478,3 +6481,85 @@ async def test_isolated_worker_broken_pipe_does_not_abort_remaining_batch_tasks(
     assert "BrokenPipeError" in broken_error.message
     assert by_task[healthy_task.task_id].run.details.error is None
     assert by_task[healthy_task.task_id].run.response is not None
+
+
+@pytest.mark.parametrize(
+    "recover,max_attempts,sandbox_timeout",
+    [(True, 1, False), (False, 1, False), (False, 2, False), (False, 1, True), (False, 2, True)],
+)
+async def test_assigned_grant_recovery_and_worker_continuation(tmp_path, recover, max_attempts, sandbox_timeout):
+    runner, batch_id, artifact, task, sessions, receipts, _, _ = _assigned_task_test_context(tmp_path)
+    scopes = PlatformToolProxyScopeRegistry()
+    runner._platform_tool_proxy_scopes = scopes
+    platform = AsyncMock()
+    platform.create_platform_tool_proxy_grant.side_effect = [
+        PlatformToolProxyGrantExhaustedError(status_code=503, message="temporary"),
+        PlatformToolProxyGrant(token=uuid4().hex, expires_at=datetime.now(UTC) + timedelta(minutes=1)),
+    ]
+    platform.execute_platform_tool_proxy_tool.return_value = PlatformToolProxyToolResult(response={})
+    proxy = PlatformToolProxyProxyToolInvoker(
+        local_invoker=Mock(), platform_tool_proxy_platform=platform, scopes=scopes,
+    )
+    assignment = MinerTaskWorkAssignment(
+        batch_id=batch_id, artifact=artifact, task=task, attempt_number=1,
+        max_attempts=max_attempts, assignment_token=_ASSIGNMENT_TOKEN,
+    )
+    sibling = assignment.model_copy(update={"task": task.model_copy(update={"task_id": uuid4()})})
+    evidence = _PlatformToolProxyReceiptOrchestrator(
+        sessions=sessions, receipt_log=receipts, error_code="platform_tool_proxy_grant_failed", caught_by_miner=True,
+    )
+
+    class Orchestrator:
+        async def execute(self, request, **kwargs):
+            if request.task.task_id == task.task_id:
+                async def invoke():
+                    now = datetime.now(UTC)
+                    await proxy.invoke("search_web", args=(), kwargs={}, context=ToolInvocationContext(
+                        session_id=request.session_id, uid=request.uid, active_attempt=1, receipt_id=uuid4().hex,
+                        receipt_started_at=now, receipt_issued_at=now,
+                    ))
+
+                with pytest.raises(PlatformToolProxyGrantExhaustedError):
+                    await invoke()
+                await evidence.evaluate(request)
+                if sandbox_timeout:
+                    raise _sandbox_invocation_error(
+                        "entrypoint deadline exceeded", status_code=504, detail_exception="TimeoutError",
+                    )
+                if recover:
+                    await invoke()
+            return _successful_execution(request)
+
+    work = _AssignedWork()
+    results = asyncio.Queue()
+    close = asyncio.Event()
+    worker = asyncio.create_task(runner.evaluate_assigned_task_queue(
+        sandbox_client=_AdmittingSandbox(), batch_id=batch_id, artifact=artifact, initial_assignments=(assignment,),
+        assigned_work=work, close_requested=close, result_queue=results, orchestrator=Orchestrator(),
+    ))
+    try:
+        first = await asyncio.wait_for(results.get(), timeout=1)
+        work.queue.put_nowait(sibling)
+        second = await asyncio.wait_for(results.get(), timeout=1)
+    finally:
+        close.set()
+        await asyncio.wait_for(worker, timeout=1)
+    assert isinstance(second, PlatformOwnedTaskExecution)
+    assert second.session.task_id == sibling.task.task_id
+    if recover:
+        assert isinstance(first, PlatformOwnedTaskExecution)
+        assert first.session.status is SessionStatus.COMPLETED
+        platform.execute_platform_tool_proxy_tool.assert_awaited_once()
+    else:
+        platform.execute_platform_tool_proxy_tool.assert_not_awaited()
+        assert first.result is None
+        attempt = first.terminal_attempt
+        assert attempt.error_code == "platform_tool_proxy_grant_failed"
+        assert attempt.delivery_failure_detail is None
+        assert len(attempt.execution_log) == 1
+        if max_attempts == 1:
+            assert attempt.retry_decision is MinerTaskAttemptRetryDecision.WILL_NOT_RETRY
+            assert attempt.terminal_effect is MinerTaskAttemptTerminalEffect.ATTEMPT_FAILURE
+        else:
+            assert attempt.retry_decision is MinerTaskAttemptRetryDecision.WILL_RETRY
+            assert attempt.terminal_effect is None
