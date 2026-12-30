@@ -18,7 +18,11 @@ from harnyx_commons.domain.shared_config import COMMONS_STRICT_CONFIG
 from harnyx_commons.domain.tool_call import SearchToolResult, ToolCall, ToolResultPolicy
 from harnyx_commons.tools.types import is_citation_source
 from harnyx_miner_sdk.json_types import JsonValue
-from harnyx_miner_sdk.structured_output import validate_output_against_schema, validate_output_size
+from harnyx_miner_sdk.structured_output import (
+    schema_failure_message,
+    validate_output_against_schema,
+    validate_output_size,
+)
 
 _MAX_RESPONSE_CHARS = 80_000
 MAX_CITATION_REFS = 200
@@ -54,10 +58,11 @@ class MinerResponsePayloadError(ValueError):
 class MinerResponseSchemaError(MinerResponsePayloadError):
     """A valid response envelope whose answer violates the requested schema."""
 
-    def __init__(self, output: JsonValue, feedback: str) -> None:
+    def __init__(self, output: JsonValue, feedback: str, *, diagnostic: str | None = None) -> None:
         super().__init__(feedback)
         self.output = output
         self.feedback = feedback
+        self.diagnostic = diagnostic
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +343,9 @@ def _validate_answer_schema(
     except ValueError as exc:
         if isinstance(exc.__cause__, JsonSchemaValidationError):
             _observe(observer, lambda target: target.schema(invalid=True))
-            raise MinerResponseSchemaError(response.output, str(exc)) from exc
+            raise MinerResponseSchemaError(
+                response.output, str(exc), diagnostic=schema_failure_message(exc.__cause__, query.output_schema)
+            ) from exc
         raise
     _observe(observer, lambda target: target.schema(invalid=False))
 

@@ -907,6 +907,52 @@ def test_unparseable_huge_legacy_offset_keeps_whole_evidence() -> None:
     assert citation.excerpts[0].start is None
 
 
+@pytest.mark.parametrize(
+    ("schema", "output", "expected"),
+    [
+        ({"type": "integer"}, "private", 'output at "": expected integer, found string'),
+        (
+            {"properties": {"a~/b": {"items": {"type": "boolean"}}}},
+            {"a~/b": [None]},
+            '"/a~0~1b/0": expected boolean, found null',
+        ),
+        ({"required": ["title"]}, {}, 'missing required property "title"'),
+        (
+            {"additionalProperties": {"type": "integer"}},
+            {"private": False},
+            'under "": expected integer, found boolean',
+        ),
+        ({"propertyNames": {"pattern": "^x"}}, {"private": 1}, 'under "": a property name violates the schema'),
+        ({"properties": {"answer": False}}, {"answer": "private"}, 'under "": a value is forbidden by the schema'),
+        (
+            {"properties": {"propertyNames": {"type": "integer"}}},
+            {"propertyNames": "private"},
+            'at "/propertyNames": expected integer, found string',
+        ),
+        (
+            {"$ref": "#/examples/0", "examples": [{"type": ["string"] * 500}]},
+            {},
+            'at "": expected string, found object',
+        ),
+        ({"enum": ["private"]}, 3, "violates enum"),
+        ({"oneOf": [{"type": "string"}, {"type": "null"}]}, {}, "violates oneOf"),
+        ({"properties": {"private\n": {"type": "string"}}}, {"private\n": 1}, 'under ""'),
+    ],
+)
+def test_schema_diagnostic_uses_only_bounded_schema_locations(schema, output, expected) -> None:
+    with pytest.raises(MinerResponseSchemaError) as failure:
+        hydrate_miner_response_payload(
+            {"output": output},
+            query=Query(text="q", output_schema=schema),
+            session_id=uuid4(),
+            receipt_log=InMemoryReceiptLog(),
+        )
+    message = failure.value.diagnostic
+    assert message and expected in message
+    assert "private" not in message
+    assert len((message + "\n  Charged: $0.00").encode()) <= 1024
+
+
 def test_only_schema_mismatch_is_recoverable_and_keeps_validation_feedback() -> None:
     query = Query(text="q", output_schema={"type": "array", "items": {"type": "string"}})
     with pytest.raises(MinerResponseSchemaError) as failure:
