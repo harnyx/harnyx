@@ -157,12 +157,14 @@ async def reference(draft, packet):
     return TerminalReference(reference_answer=ReferenceAnswer(text=draft.answer))
 
 
-async def run(author=None, runner=None, *, render=reference, solver_miss_f1=None, **kwargs):
+async def run(author=None, runner=None, *, render=reference, solver_miss_f1=None, on_draft_frozen=None, **kwargs):
     author, runner = author or FakeAuthor(), runner or FakeRunner()
     mode = "structured" if author.structured else "plain_text"
     session = CandidateSession(task_id="candidate", effective_date=datetime.now(UTC).date())
     result = CandidateResult(mode=mode, status="operational_failure")
     pipeline_kwargs = {} if solver_miss_f1 is None else {"solver_miss_f1": solver_miss_f1}
+    if on_draft_frozen is not None:
+        pipeline_kwargs["on_draft_frozen"] = on_draft_frozen
     return await CandidatePipeline(author=author, runner=runner, render_reference=render, **pipeline_kwargs).run(
         mode=mode, fast=True, session=session, result=result, deadline=monotonic() + 3, **kwargs
     )

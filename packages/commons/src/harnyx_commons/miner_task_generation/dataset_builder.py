@@ -20,7 +20,7 @@ from harnyx_commons.miner_task_generation.input_buffers import (
 )
 from harnyx_commons.task_ownership import wait_for_owned_task
 
-from .candidate_pipeline import CandidatePipeline, GenerationRunnerPort
+from .candidate_pipeline import CandidatePipeline, DraftFrozenCallback, GenerationRunnerPort
 from .contracts import (
     AuthorReference,
     BatchGenerationResult,
@@ -56,13 +56,19 @@ class MinerTaskDatasetBuilder:
         render_reference: Callable[[QuestionDraft, AuthorReference], Awaitable[TerminalReference]],
         rng: random.Random | None = None,
         timeout_seconds: float = 7200,
+        on_draft_frozen: DraftFrozenCallback | None = None,
     ) -> None:
         if not 0 < timeout_seconds <= 7200:
             raise ValueError("Generation timeout must be positive and at most two hours")
         self._input_budget = GenerationInputBudget()
         self._runner = runner
         self._author = author
-        self._pipeline = CandidatePipeline(runner=runner, author=author, render_reference=render_reference)
+        self._pipeline = CandidatePipeline(
+            runner=runner,
+            author=author,
+            render_reference=render_reference,
+            on_draft_frozen=on_draft_frozen,
+        )
         self._rng = rng or random.Random()  # noqa: S311 - response-mode sampling, not cryptography
         self._timeout = timeout_seconds
 

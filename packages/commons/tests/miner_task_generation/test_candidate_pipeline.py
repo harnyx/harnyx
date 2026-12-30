@@ -336,3 +336,65 @@ async def test_candidate_pipeline_failure_logs_safe_rpc_fields_without_raw_messa
     assert all(record.message != "task_generation.failure.details" for record in caplog.records)
     assert "private-draft-answer" not in caplog.text
     assert "private-draft-answer" not in repr([record.__dict__.get("data") for record in caplog.records])
+
+
+@pytest.mark.parametrize("structured", [False, True])
+async def test_on_draft_frozen_triggers_once_on_paired_miss_with_isolated_deep_copy(structured):
+    calls = []
+
+    async def hook(session, frozen_draft, trigger_reason, trigger_round):
+        calls.append((session, frozen_draft, trigger_reason, trigger_round))
+        # Mutating the hook draft must never mutate last_tested_draft or finalized output.
+        frozen_draft.question = "MUTATED BY HOOK"
+        frozen_draft.answer = "MUTATED ANSWER"
+        frozen_draft.source_support.clear()
+
+    author = FakeAuthor(structured=structured, duplicate=True)
+    runner = FakeRunner()
+    result = await run(author, runner, on_draft_frozen=hook)
+
+    assert result.finalized is not None
+    assert result.status == "finalized"
+    assert len(calls) == 1
+    session, frozen_draft, trigger_reason, trigger_round = calls[0]
+    assert session.task_id == "candidate"
+    assert trigger_reason == "paired_miss"
+    assert trigger_round == 1
+    assert isinstance(frozen_draft, type(draft(structured)))
+    assert result.finalized.task.query.text == draft(structured).question
+    assert result.finalized.task.reference_answer.text == draft(structured).answer
+
+
+async def test_on_draft_frozen_triggers_once_on_round_5_and_not_on_earlier_non_miss_rounds():
+    calls = []
+
+    def sync_hook(session, frozen_draft, trigger_reason, trigger_round):
+        calls.append((session.task_id, frozen_draft.question, trigger_reason, trigger_round))
+
+    author = FakeAuthor(rounds=5)
+    runner = FakeRunner(expected=2)
+    result = await run(author, runner, on_draft_frozen=sync_hook)
+
+    assert result.finalized is not None
+    assert result.status == "finalized"
+    assert calls == [("candidate", "Revised question for round 5", "round_5", 5)]
+
+
+async def test_on_draft_frozen_fails_open_on_exception_and_never_swallows_cancellation(caplog):
+    async def failing_hook(_session, _draft, _reason, _round):
+        raise RuntimeError("shadow hook boom")
+
+    caplog.set_level(logging.WARNING, logger="harnyx_commons.miner_task_generation")
+    result = await run(FakeAuthor(), FakeRunner(), on_draft_frozen=failing_hook)
+    assert result.finalized is not None
+    assert result.status == "finalized"
+    warning = next(rec for rec in caplog.records if rec.message == "task_generation.on_draft_frozen.failed")
+    assert warning.__dict__["data"]["trigger_reason"] == "paired_miss"
+    assert warning.__dict__["data"]["trigger_round"] == 1
+    assert warning.__dict__["data"]["exception_type"] == "RuntimeError"
+
+    async def cancelling_hook(_session, _draft, _reason, _round):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await run(FakeAuthor(), FakeRunner(), on_draft_frozen=cancelling_hook)

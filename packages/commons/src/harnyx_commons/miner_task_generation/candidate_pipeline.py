@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
 from collections.abc import Awaitable, Callable
 from time import monotonic
-from typing import Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 from uuid import uuid4
 
 from harnyx_commons.domain.miner_task import MinerTask, Query, ReferenceAnswerRubric
@@ -48,6 +49,11 @@ MAX_CYCLES = 5
 SOLVER_MISS_F1: float = 1 / 3
 SOLVER_ROLES = ("solver", "grounded_solver")
 TResult = TypeVar("TResult")
+DraftFrozenReason = Literal["paired_miss", "round_5"]
+DraftFrozenCallback = Callable[
+    [CandidateSession, QuestionDraft | StructuredQuestionDraft, DraftFrozenReason, int],
+    Awaitable[None] | None,
+]
 
 
 async def settle_pair(tasks: dict[str, asyncio.Task[TResult]], completed: dict[str, TResult]) -> None:
@@ -108,11 +114,13 @@ class CandidatePipeline:
         author: ConstructionAuthorPort,
         render_reference: Callable[[QuestionDraft, AuthorReference], Awaitable[TerminalReference]],
         solver_miss_f1: float = SOLVER_MISS_F1,
+        on_draft_frozen: DraftFrozenCallback | None = None,
     ) -> None:
         if not math.isfinite(solver_miss_f1) or not 0.0 <= solver_miss_f1 <= 1.0:
             raise ValueError("solver_miss_f1 must be a finite value between 0.0 and 1.0")
         self._runner, self._author, self._render_reference = runner, author, render_reference
         self._solver_miss_f1 = solver_miss_f1
+        self._on_draft_frozen = on_draft_frozen
 
     async def run(
         self,
@@ -130,6 +138,7 @@ class CandidatePipeline:
         decision: FinishDecision | None = None
         declaration: AuthorDeclaration | None = None
         last_tested_draft: QuestionDraft | None = None
+        draft_frozen_triggered = False
         finish_lock = asyncio.Lock()
 
         async def record_checkpoint(state: GenerationCheckpoint) -> None:
@@ -147,6 +156,7 @@ class CandidatePipeline:
             )
 
         async def solve_round(draft: QuestionDraft, cycle: int, fingerprint: str) -> ChallengeFeedback:
+            nonlocal draft_frozen_triggered
             session.cycle = cycle
             record = CycleRecord(cycle=cycle, draft=draft.model_copy(deep=True))
             result.cycles.append(record)
@@ -191,9 +201,42 @@ class CandidatePipeline:
                     )
                 )
             logger.debug("task_generation.cycle.completed", extra={"data": record.model_dump(mode="json")})
-            return ChallengeFeedback(
+            feedback = ChallengeFeedback(
                 cycle, fingerprint, record, paired_miss, not paired_miss and cycle < MAX_CYCLES, MAX_CYCLES - cycle
             )
+            if (
+                self._on_draft_frozen is not None
+                and not draft_frozen_triggered
+                and (feedback.paired_miss or feedback.rounds_remaining == 0)
+            ):
+                draft_frozen_triggered = True
+                trigger_reason: DraftFrozenReason = "paired_miss" if feedback.paired_miss else "round_5"
+                trigger_round = len(rounds)
+                try:
+                    hook_result = self._on_draft_frozen(
+                        session,
+                        draft.model_copy(deep=True),
+                        trigger_reason,
+                        trigger_round,
+                    )
+                    if inspect.isawaitable(hook_result):
+                        await hook_result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "task_generation.on_draft_frozen.failed",
+                        extra={
+                            "data": {
+                                **extract_safe_error_log_fields(exc),
+                                "task_id": session.task_id,
+                                "trigger_reason": trigger_reason,
+                                "trigger_round": trigger_round,
+                                "exception_type": type(exc).__name__,
+                            }
+                        },
+                    )
+            return feedback
 
         async def challenge(draft: QuestionDraft, cycle: int) -> ChallengeFeedback:
             nonlocal last_tested_draft
