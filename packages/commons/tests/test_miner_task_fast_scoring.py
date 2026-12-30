@@ -785,3 +785,41 @@ def test_merge_hydrated_reference_note_preserves_trailing_cr_before_eof_and_crlf
         parsed = parse_reference_note(merged)
         assert parsed.author_scope == "가\x00"
         assert parsed.supplementary_note == "Endpoint note."
+
+
+def test_fast_judge_rule4_preserves_original_protections_and_enforces_individual_enumeration() -> None:
+    """Rule 4 forbids umbrella collapsing of extra candidate answers while preserving every original protection."""
+    original_sentences = (
+        "4. Identify in `excessive_components` ONLY distinct extra or unrequested wrong, contradictory, "
+        "non-responsive, or unsupported answer assertions NOT already represented as an "
+        "`incorrect_attempted` expected component (do NOT double-count an `incorrect_attempted` expected "
+        "component in `excessive_components`).",
+        "A pure omission is not excessive.",
+        "Harmless explanation or formatting is not excessive unless it asserts additional answer content.",
+        "Inline citation markers/pointers (such as `[[1]]`, `[[2]]`, `[[n]]`) are NEVER excessive components, "
+        "extra claims, or incorrect attempts — ignore them completely when evaluating expected components and "
+        "counting `excessive_components`.",
+        "An `author_scope`-authorized variant is not excessive.",
+    )
+    arm_p_v2_sentences = (
+        "Emit EXACTLY ONE separate entry with a distinct `component_id` for EACH individual unrequested "
+        "candidate answer, entity, name, or value asserted as an answer — NEVER collapse, group, or summarize "
+        "multiple extra candidate answers into a single collective or umbrella `component_id` (such as one "
+        "bucket label representing multiple extra guesses).",
+        "Supporting explanation, methodology/provenance narrative, citations, URLs, verification tables, or "
+        "alternatives explicitly ruled out as non-qualifying comparisons are not excessive ONLY when they "
+        "supply supporting context and do NOT assert additional candidate answers; any unrequested candidate "
+        "answers embedded inside explanations, tables, notes, or lists MUST still be counted individually.",
+    )
+
+    for sentence in original_sentences:
+        assert sentence in FAST_JUDGE_SYSTEM_PROMPT
+    for sentence in arm_p_v2_sentences:
+        assert sentence in FAST_JUDGE_SYSTEM_PROMPT
+
+    messages = build_fast_judge_messages(
+        query=Query(text="Question", fast=True),
+        reference_answer=ReferenceAnswer(text="Answer"),
+        miner_response=Response(text="Answer"),
+    )
+    assert messages.system_prompt == FAST_JUDGE_SYSTEM_PROMPT
