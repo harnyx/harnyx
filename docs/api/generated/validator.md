@@ -2244,6 +2244,91 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 
 </details>
 
+<a id="model-referenceselectionrequestlocalidjoinspec"></a>
+### Model: ReferenceSelectionRequestLocalIdJoinSpec
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `context_fields` |  |  | opt | array[`string`] (default: []) |
+| `label` |  |  | opt | `string` (nullable) |
+| `lookup_collection_path` |  |  | req | `string` |
+| `lookup_extract_fields` |  |  | req | array[`string`] |
+| `lookup_id_field` |  |  | opt | `string` (nullable) |
+| `source_id_path` |  |  | req | `string` |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "additionalProperties": false,
+  "description": "Declarative per-answer foreign-key resolution spec.",
+  "properties": {
+    "context_fields": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Context Fields",
+      "type": "array"
+    },
+    "label": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Label"
+    },
+    "lookup_collection_path": {
+      "minLength": 2,
+      "title": "Lookup Collection Path",
+      "type": "string"
+    },
+    "lookup_extract_fields": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Lookup Extract Fields",
+      "type": "array"
+    },
+    "lookup_id_field": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Lookup Id Field"
+    },
+    "source_id_path": {
+      "minLength": 2,
+      "title": "Source Id Path",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id_path",
+    "lookup_collection_path",
+    "lookup_extract_fields"
+  ],
+  "title": "LocalIdJoinSpec",
+  "type": "object"
+}
+```
+
+</details>
+
 <a id="model-referenceselectionrequestminertask"></a>
 ### Model: ReferenceSelectionRequestMinerTask
 
@@ -2262,6 +2347,7 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 |  | `note` |  | opt | `string` (nullable) |
 |  | `rubric` |  | opt | [ReferenceSelectionRequestReferenceAnswerRubric](#model-referenceselectionrequestreferenceanswerrubric) (nullable) |
 |  |  | `answer_components` | opt | array[`string`] (default: []) |
+|  |  | `projection_spec` | opt | [ReferenceSelectionRequestStructuredOutputProjectionSpec](#model-referenceselectionrequeststructuredoutputprojectionspec) (nullable) |
 |  |  | `scope` | opt | `string` (nullable) |
 |  | `text` |  | req | `string` |
 | `task_id` |  |  | req | `string` (format: uuid) |
@@ -2374,6 +2460,12 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 | `note` |  |  | opt | `string` (nullable) |
 | `rubric` |  |  | opt | [ReferenceSelectionRequestReferenceAnswerRubric](#model-referenceselectionrequestreferenceanswerrubric) (nullable) |
 |  | `answer_components` |  | opt | array[`string`] (default: []) |
+|  | `projection_spec` |  | opt | [ReferenceSelectionRequestStructuredOutputProjectionSpec](#model-referenceselectionrequeststructuredoutputprojectionspec) (nullable) |
+|  |  | `context_paths` | opt | array[`string`] (default: []) |
+|  |  | `local_id_joins` | opt | array[[ReferenceSelectionRequestLocalIdJoinSpec](#model-referenceselectionrequestlocalidjoinspec)] (default: []) |
+|  |  | `rationale` | opt | `string` (default: ) |
+|  |  | `target_paths` | opt | array[`string`] (default: []) |
+|  |  | `version` | opt | `string` (default: v1) |
 |  | `scope` |  | opt | `string` (nullable) |
 | `text` |  |  | req | `string` |
 
@@ -2454,6 +2546,18 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
 | 1st level | 2nd level | 3rd level | Req | Notes |
 | --- | --- | --- | --- | --- |
 | `answer_components` |  |  | opt | array[`string`] (default: []) |
+| `projection_spec` |  |  | opt | [ReferenceSelectionRequestStructuredOutputProjectionSpec](#model-referenceselectionrequeststructuredoutputprojectionspec) (nullable) |
+|  | `context_paths` |  | opt | array[`string`] (default: []) |
+|  | `local_id_joins` |  | opt | array[[ReferenceSelectionRequestLocalIdJoinSpec](#model-referenceselectionrequestlocalidjoinspec)] (default: []) |
+|  |  | `context_fields` | opt | array[`string`] (default: []) |
+|  |  | `label` | opt | `string` (nullable) |
+|  |  | `lookup_collection_path` | req | `string` |
+|  |  | `lookup_extract_fields` | req | array[`string`] |
+|  |  | `lookup_id_field` | opt | `string` (nullable) |
+|  |  | `source_id_path` | req | `string` |
+|  | `rationale` |  | opt | `string` (default: ) |
+|  | `target_paths` |  | opt | array[`string`] (default: []) |
+|  | `version` |  | opt | `string` (default: v1) |
 | `scope` |  |  | opt | `string` (nullable) |
 
 <details>
@@ -2471,6 +2575,17 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
       },
       "title": "Answer Components",
       "type": "array"
+    },
+    "projection_spec": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ReferenceSelectionRequestStructuredOutputProjectionSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "scope": {
       "anyOf": [
@@ -2566,6 +2681,74 @@ Body: [ValidatorReadinessFailureResponse](#model-validatorreadinessfailurerespon
     "result_id"
   ],
   "title": "SearchToolResult",
+  "type": "object"
+}
+```
+
+</details>
+
+<a id="model-referenceselectionrequeststructuredoutputprojectionspec"></a>
+### Model: ReferenceSelectionRequestStructuredOutputProjectionSpec
+
+| 1st level | 2nd level | 3rd level | Req | Notes |
+| --- | --- | --- | --- | --- |
+| `context_paths` |  |  | opt | array[`string`] (default: []) |
+| `local_id_joins` |  |  | opt | array[[ReferenceSelectionRequestLocalIdJoinSpec](#model-referenceselectionrequestlocalidjoinspec)] (default: []) |
+|  | `context_fields` |  | opt | array[`string`] (default: []) |
+|  | `label` |  | opt | `string` (nullable) |
+|  | `lookup_collection_path` |  | req | `string` |
+|  | `lookup_extract_fields` |  | req | array[`string`] |
+|  | `lookup_id_field` |  | opt | `string` (nullable) |
+|  | `source_id_path` |  | req | `string` |
+| `rationale` |  |  | opt | `string` (default: ) |
+| `target_paths` |  |  | opt | array[`string`] (default: []) |
+| `version` |  |  | opt | `string` (default: v1) |
+
+<details>
+<summary>JSON schema</summary>
+
+```json
+{
+  "additionalProperties": false,
+  "description": "Versioned declarative projection spec linking rubric components to an output schema.",
+  "properties": {
+    "context_paths": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Context Paths",
+      "type": "array"
+    },
+    "local_id_joins": {
+      "default": [],
+      "items": {
+        "$ref": "#/components/schemas/ReferenceSelectionRequestLocalIdJoinSpec"
+      },
+      "title": "Local Id Joins",
+      "type": "array"
+    },
+    "rationale": {
+      "default": "",
+      "title": "Rationale",
+      "type": "string"
+    },
+    "target_paths": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Target Paths",
+      "type": "array"
+    },
+    "version": {
+      "const": "v1",
+      "default": "v1",
+      "title": "Version",
+      "type": "string"
+    }
+  },
+  "title": "StructuredOutputProjectionSpec",
   "type": "object"
 }
 ```

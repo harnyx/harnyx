@@ -27,6 +27,10 @@ from harnyx_commons.domain.judge_usage import JudgeUsageSummary
 from harnyx_commons.domain.shared_config import COMMONS_STRICT_CONFIG
 from harnyx_commons.domain.tool_usage import ToolUsageSummary
 from harnyx_commons.provider_evidence import ProviderEvidence, pack_judge_evidence
+from harnyx_commons.structured_output_projection import (
+    StructuredOutputProjectionSpec,
+    iter_projection_spec_strings,
+)
 from harnyx_miner_sdk.json_types import JsonValue
 from harnyx_miner_sdk.query import Query
 from harnyx_miner_sdk.structured_output import compact_json, validate_output_size
@@ -149,6 +153,10 @@ class ReferenceAnswerRubric(BaseModel):
         max_length=MAX_REFERENCE_RUBRIC_CHARS,
         exclude_if=lambda value: value is None,
     )
+    projection_spec: StructuredOutputProjectionSpec | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     @field_validator("answer_components", mode="before")
     @classmethod
@@ -190,8 +198,19 @@ class ReferenceAnswerRubric(BaseModel):
     def _validate_nonempty_and_size(self) -> Self:
         if not self.answer_components and self.scope is None:
             raise ValueError("reference rubric must include answer_components or scope")
-        total_chars = sum(len(item) for item in self.answer_components) + (
-            len(self.scope) if self.scope is not None else 0
+        projection_spec_chars = 0
+        if self.projection_spec is not None:
+            for item in iter_projection_spec_strings(self.projection_spec):
+                if _POSTGRES_UNSAFE_RUBRIC_CHARACTER.search(item) is not None:
+                    raise ValueError(
+                        "reference rubric projection_spec must not contain PostgreSQL-unsafe "
+                        "NUL or surrogate characters"
+                    )
+            projection_spec_chars = len(self.projection_spec.model_dump_json())
+        total_chars = (
+            sum(len(item) for item in self.answer_components)
+            + (len(self.scope) if self.scope is not None else 0)
+            + projection_spec_chars
         )
         if total_chars > MAX_REFERENCE_RUBRIC_CHARS:
             raise ValueError(

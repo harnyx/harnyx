@@ -47,13 +47,14 @@ from harnyx_commons.llm.schema import (
 from harnyx_commons.miner_task_fast_scoring import (
     FAST_SCORING_VERSION,
     FastJudgeAssessment,
+    build_expansion_limit_fast_score_evidence,
     build_fast_judge_messages,
     build_fast_score_evidence,
-    calculate_fast_f1,
     extract_reference_rubric_and_note,
     fast_judge_postprocessor,
     validate_fast_judge_assessment,
 )
+from harnyx_commons.structured_output_projection import ProjectionExpansionLimitError
 
 _MAX_RENDERED_CITATIONS = 200
 _PAIRWISE_REASONING_SEPARATOR = "\n\n---\n\n"
@@ -542,11 +543,33 @@ class EvaluationScoringService:
         reference_response: ReferenceAnswer | PublicReferenceAnswer,
         include_f1_evidence: bool = False,
     ) -> EvaluationScoringResult:
-        messages = build_fast_judge_messages(
-            query=query,
-            reference_answer=reference_response,
-            miner_response=miner_response,
-        )
+        try:
+            messages = build_fast_judge_messages(
+                query=query,
+                reference_answer=reference_response,
+                miner_response=miner_response,
+            )
+        except ProjectionExpansionLimitError:
+            rubric_components, _, _ = extract_reference_rubric_and_note(reference_response)
+            expected_component_ids = tuple(
+                f"c{index}" for index in range(1, len(rubric_components) + 1)
+            )
+            evidence = build_expansion_limit_fast_score_evidence(
+                expected_component_ids=expected_component_ids,
+            )
+            return EvaluationScoringResult(
+                score_breakdown=ScoreBreakdown(
+                    comparison_score=0.0,
+                    total_score=0.0,
+                    scoring_version=F1_DEEP_SCORING_VERSION if include_f1_evidence else FAST_SCORING_VERSION,
+                    reasoning=None,
+                    f1_score=0.0 if include_f1_evidence else None,
+                    f1_score_evidence=evidence if include_f1_evidence else None,
+                ),
+                judge_usage=merge_judge_usage(()),
+                provider_evidence=(),
+                evaluation_trace=None,
+            )
         judged = await self._invoke_structured_judge(
             system_prompt=messages.system_prompt,
             user_prompt=messages.user_prompt,
@@ -558,7 +581,12 @@ class EvaluationScoringService:
             judged.output,
             expected_component_ids=messages.expected_component_ids,
         )
-        score = calculate_fast_f1(assessment, expected_component_ids=messages.expected_component_ids)
+        evidence = build_fast_score_evidence(
+            assessment,
+            expected_component_ids=messages.expected_component_ids,
+            fk_violations=messages.fk_violations,
+        )
+        score = evidence.computed_f1
         reasoning = _build_single_judge_reasoning(judged)
         return EvaluationScoringResult(
             score_breakdown=ScoreBreakdown(
@@ -567,14 +595,7 @@ class EvaluationScoringService:
                 scoring_version=F1_DEEP_SCORING_VERSION if include_f1_evidence else FAST_SCORING_VERSION,
                 reasoning=reasoning,
                 f1_score=score if include_f1_evidence else None,
-                f1_score_evidence=(
-                    build_fast_score_evidence(
-                        assessment,
-                        expected_component_ids=messages.expected_component_ids,
-                    )
-                    if include_f1_evidence
-                    else None
-                ),
+                f1_score_evidence=evidence if include_f1_evidence else None,
             ),
             judge_usage=judged.judge_usage,
             provider_evidence=judged.provider_evidence,

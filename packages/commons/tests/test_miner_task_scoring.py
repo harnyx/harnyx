@@ -1395,9 +1395,7 @@ def test_pairwise_render_omits_dedicated_rubric_and_strips_legacy_headers_for_ex
     assert rendered_legacy_structured == rendered_miner
     assert "rubric" not in rendered_clean_ref
 
-    rendered_plain_miner = miner_task_scoring._render_answer_for_judge(
-        position="second", answer=Response(text="Paris")
-    )
+    rendered_plain_miner = miner_task_scoring._render_answer_for_judge(position="second", answer=Response(text="Paris"))
     rendered_legacy_plain = miner_task_scoring._render_answer_for_judge(
         position="second", answer=legacy_header_only_reference
     )
@@ -2626,9 +2624,7 @@ def test_public_reference_judgment_redacts_free_form_f1_component_ids_to_positio
                 FastScoreExpectedComponent(component_id=f"expected:{scope_sentinel}", is_correct=True),
                 FastScoreExpectedComponent(component_id="second_slot", is_correct=False),
             ),
-            excessive_components=(
-                FastScoreExcessiveComponent(component_id=f"excessive:{scope_sentinel}"),
-            ),
+            excessive_components=(FastScoreExcessiveComponent(component_id=f"excessive:{scope_sentinel}"),),
             precision=0.5,
             recall=0.5,
         ),
@@ -2649,3 +2645,352 @@ def test_public_reference_judgment_redacts_free_form_f1_component_ids_to_positio
     # Historical pair-only result passes through unchanged.
     historical = ScoreBreakdown(comparison_score=0.5, total_score=0.5, scoring_version="v1")
     assert public_reference_judgment(historical) == historical
+
+
+async def test_f1_deep_scoring_with_projection_spec_applies_typed_fk_penalties_and_keeps_pairwise_untouched() -> None:
+    """End-to-end EvaluationScoringService reproduction for projected Fast F1 + typed FK penalties vs Deep Pairwise."""
+    from harnyx_commons.miner_task_fast_scoring import FAST_JUDGE_SYSTEM_PROMPT
+    from harnyx_commons.structured_output_projection import (
+        LocalIdJoinSpec,
+        StructuredOutputProjectionSpec,
+    )
+    from harnyx_miner_sdk.structured_output import compact_json
+
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["selected_ids", "people", "audit_narrative"],
+        "additionalProperties": False,
+        "properties": {
+            "selected_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "people": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["person_id", "display_name", "bio"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "person_id": {"type": "string", "minLength": 1},
+                        "display_name": {"type": "string", "minLength": 1},
+                        "bio": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "audit_narrative": {"type": "string", "minLength": 1},
+        },
+    }
+    spec = StructuredOutputProjectionSpec(
+        local_id_joins=(
+            LocalIdJoinSpec(
+                source_id_path="$.selected_ids[*]",
+                lookup_collection_path="$.people[*]",
+                lookup_id_field="person_id",
+                lookup_extract_fields=("display_name",),
+                label="join0",
+            ),
+        ),
+        rationale="Resolve selected_ids via people table.",
+    )
+    ref_doc = {
+        "selected_ids": ["p1", "p2"],
+        "people": [
+            {"person_id": "p1", "display_name": "Alice", "bio": "Reference bio 1."},
+            {"person_id": "p2", "display_name": "Bob", "bio": "Reference bio 2."},
+            {"person_id": "p3", "display_name": "Unselected Distractor", "bio": "Reference distractor."},
+        ],
+        "audit_narrative": "Full reference narrative kept only for Deep Pairwise.",
+    }
+    miner_doc = {
+        "selected_ids": ["p1", "p2", "p999"],
+        "people": [
+            {"person_id": "p1", "display_name": "Alice", "bio": "Miner bio 1a."},
+            {"person_id": "p1", "display_name": "Fake Alice", "bio": "Miner bio 1b."},
+            {"person_id": "p2", "display_name": "Bob", "bio": "Miner bio 2."},
+            {"person_id": "p4", "display_name": "Unlinked Miner Distractor", "bio": "Distractor."},
+        ],
+        "audit_narrative": "Full miner narrative kept only for Deep Pairwise.",
+    }
+    enriched_scope = "Exact display names of the two selected people."
+    full_ref_note = "Complete reference research report [[1]]."
+    full_miner_note = "Complete miner research note [[1]]."
+    cit = AnswerCitation(
+        url="https://example.org/source",
+        title="Source",
+        excerpts=(CitationExcerpt(start=0, end=10, text="Alice Bob."),),
+    )
+
+    task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name the two selected people.", output_schema=schema, fast=False),
+        reference_answer=ReferenceAnswer(
+            text=compact_json(ref_doc),
+            note=full_ref_note,
+            citations=(cit,),
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Alice", "Bob"),
+                scope=enriched_scope,
+                projection_spec=spec,
+            ),
+        ),
+    )
+    miner_response = Response(output=miner_doc, note=full_miner_note, citations=(cit,))
+
+    captured_requests: list[AbstractLlmRequest] = []
+
+    class _ContractStubProvider:
+        async def invoke(self, request: AbstractLlmRequest) -> LlmResponse:
+            captured_requests.append(request)
+            if request.use_case == "miner_task_fast_correctness_judge":
+                assessment = FastJudgeAssessment.model_validate(
+                    {
+                        "expected_components": [
+                            {"component_id": "c1", "status": "omitted"},
+                            {"component_id": "c2", "status": "correct"},
+                        ],
+                        "excessive_components": [],
+                    }
+                )
+                return LlmResponse(
+                    id="fast-resp",
+                    choices=(
+                        LlmChoice(
+                            index=0,
+                            message=LlmChoiceMessage(role="assistant", content=()),
+                        ),
+                    ),
+                    usage=LlmUsage(),
+                    postprocessed=assessment,
+                )
+            return LlmResponse(
+                id="pw-resp",
+                choices=(
+                    LlmChoice(
+                        index=0,
+                        message=LlmChoiceMessage(role="assistant", content=()),
+                    ),
+                ),
+                usage=LlmUsage(),
+                postprocessed=_PairwisePreference(preferred_position="first"),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    service = EvaluationScoringService(
+        llm_provider=_ContractStubProvider(),  # type: ignore[arg-type]
+        config=EvaluationScoringConfig(provider="chutes", model="test-model"),
+    )
+    result = await service.score(
+        task=task,
+        response=miner_response,
+        scoring_contract=F1_DEEP_SCORING_VERSION,
+    )
+    assert isinstance(result, miner_task_scoring.EvaluationScoringResult)
+    evidence = result.score_breakdown.f1_score_evidence
+    assert evidence is not None
+
+    # Python deterministically injects both typed FK violations: 1 correct / (1 + 2 excessive) = 1/3 precision,
+    # 1/2 recall -> F1 = 2 * (1/3) * (1/2) / (1/3 + 1/2) = 0.4
+    assert [item.component_id for item in evidence.excessive_components] == [
+        "fk_duplicate:j0:str:p1",
+        "fk_unresolved:j0:str:p999",
+    ]
+    assert evidence.precision == pytest.approx(1 / 3)
+    assert evidence.recall == pytest.approx(0.5)
+    assert result.score_breakdown.f1_score == pytest.approx(0.4)
+
+    fast_reqs = [req for req in captured_requests if req.use_case == "miner_task_fast_correctness_judge"]
+    pw_reqs = [req for req in captured_requests if req.use_case == "miner_task_pairwise_judge"]
+    assert len(fast_reqs) == 1
+    assert len(pw_reqs) == 2
+
+    # Fast judge receives clean projected Sub-JSON (markers & distractors stripped), omits output_contract,
+    # keeps unchanged FAST_JUDGE_SYSTEM_PROMPT, and sets reference_note=None.
+    fast_system = fast_reqs[0].messages[0].content[0].text
+    fast_user = fast_reqs[0].messages[1].content[0].text
+    assert fast_system == FAST_JUDGE_SYSTEM_PROMPT
+    assert fast_user is not None
+    fast_payload = json.loads(fast_user.removeprefix("Payload:\n"))
+    assert fast_payload["reference_note"] is None
+    assert fast_payload["author_scope"] == enriched_scope
+    assert json.loads(fast_payload["reference_answer"]) == {
+        "_resolved_join0": [
+            {"_source_id": "p1", "display_name": "Alice"},
+            {"_source_id": "p2", "display_name": "Bob"},
+        ]
+    }
+    assert json.loads(fast_payload["miner_answer"]) == {
+        "_resolved_join0": [{"_source_id": "p2", "display_name": "Bob"}]
+    }
+    assert "_duplicate_lookup_id" not in fast_payload["miner_answer"]
+    assert "_unresolved_id" not in fast_payload["miner_answer"]
+    assert "audit_narrative" not in fast_payload["miner_answer"]
+    assert "output_contract" not in fast_payload
+
+    # Deep Pairwise receives 100% untouched full schema, full JSONs, and full notes in both orders.
+    for pw_req in pw_reqs:
+        pw_user = pw_req.messages[1].content[0].text
+        assert pw_user is not None
+        pw_payload = json.loads(pw_user.split("Payload:\n", 1)[1])
+        assert pw_payload["output_contract"] == schema
+        answers_by_text = {entry["answer_text"]: entry["note"] for entry in pw_payload["answers"]}
+        assert answers_by_text == {
+            compact_json(ref_doc): full_ref_note,
+            compact_json(miner_doc): full_miner_note,
+        }
+
+
+async def test_projection_expansion_bomb_gives_deterministic_zero_for_miner_and_fails_closed_for_reference() -> None:
+    """Miner amplification bomb scores 0.0 with 0 judge calls; oversized reference raises ProjectionSpecError."""
+    from harnyx_commons.structured_output_projection import (
+        LocalIdJoinSpec,
+        ProjectionSpecError,
+        StructuredOutputProjectionSpec,
+    )
+    from harnyx_miner_sdk.structured_output import compact_json
+
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["selected_ids", "people"],
+        "additionalProperties": False,
+        "properties": {
+            "selected_ids": {"type": "array", "items": {"type": "string"}},
+            "people": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["person_id", "display_name"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "person_id": {"type": "string"},
+                        "display_name": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+    spec = StructuredOutputProjectionSpec(
+        local_id_joins=(
+            LocalIdJoinSpec(
+                source_id_path="$.selected_ids[*]",
+                lookup_collection_path="$.people[*]",
+                lookup_id_field="person_id",
+                lookup_extract_fields=("display_name",),
+                label="people",
+            ),
+        )
+    )
+    clean_ref = {
+        "selected_ids": ["p1"],
+        "people": [{"person_id": "p1", "display_name": "Alice"}],
+    }
+    bomb_doc = {
+        "selected_ids": ["p1"] * 500,
+        "people": [{"person_id": "p1", "display_name": "A" * 2_000}],
+    }
+    assert len(compact_json(bomb_doc)) < 5_000
+
+    class _ZeroCallProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def invoke(self, request: AbstractLlmRequest) -> LlmResponse:
+            self.calls += 1
+            raise AssertionError(f"LLM judge should not be called on expansion limit breach: {request.use_case}")
+
+        async def aclose(self) -> None:
+            return None
+
+    provider = _ZeroCallProvider()
+    service = EvaluationScoringService(
+        llm_provider=provider,  # type: ignore[arg-type]
+        config=EvaluationScoringConfig(provider="chutes", model="test-model"),
+    )
+
+    miner_bomb_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name the selected person.", output_schema=schema, fast=True),
+        reference_answer=ReferenceAnswer(
+            text=compact_json(clean_ref),
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Alice",),
+                scope="Exact display name.",
+                projection_spec=spec,
+            ),
+        ),
+    )
+    miner_result = await service.score(
+        task=miner_bomb_task,
+        response=Response(output=bomb_doc),
+        scoring_contract=F1_DEEP_SCORING_VERSION,
+    )
+    assert provider.calls == 0
+    assert isinstance(miner_result, miner_task_scoring.EvaluationScoringResult)
+    assert miner_result.score_breakdown.total_score == 0.0
+    assert miner_result.score_breakdown.f1_score == 0.0
+    evidence = miner_result.score_breakdown.f1_score_evidence
+    assert evidence is not None
+    assert [(c.component_id, c.is_correct) for c in evidence.expected_components] == [("c1", False)]
+    assert [c.component_id for c in evidence.excessive_components] == ["projection_expansion_limit_exceeded"]
+
+    ref_bomb_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name the selected person.", output_schema=schema, fast=True),
+        reference_answer=ReferenceAnswer(
+            text=compact_json(bomb_doc),
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Alice",),
+                scope="Exact display name.",
+                projection_spec=spec,
+            ),
+        ),
+    )
+    with pytest.raises(ProjectionSpecError, match="reference answer projection exceeded expansion limit"):
+        await service.score(
+            task=ref_bomb_task,
+            response=Response(output=clean_ref),
+            scoring_contract=F1_DEEP_SCORING_VERSION,
+        )
+    assert provider.calls == 0
+
+    # Aggregate FK violation bomb: 20 joins x 1,000 distinct dangling IDs -> deterministic 0.0, 0 judge calls.
+    multi_join_spec = StructuredOutputProjectionSpec(
+        local_id_joins=tuple(
+            LocalIdJoinSpec(
+                source_id_path="$.selected_ids[*]",
+                lookup_collection_path="$.people[*]",
+                lookup_id_field="person_id",
+                lookup_extract_fields=("display_name",),
+                label=f"j{idx}",
+            )
+            for idx in range(20)
+        )
+    )
+    violation_bomb_task = MinerTask(
+        task_id=uuid4(),
+        query=Query(text="Name the selected person.", output_schema=schema, fast=True),
+        reference_answer=ReferenceAnswer(
+            text=compact_json(clean_ref),
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Alice",),
+                scope="Exact display name.",
+                projection_spec=multi_join_spec,
+            ),
+        ),
+    )
+    violation_bomb_doc = {"selected_ids": [f"{i:x}" for i in range(1_000)], "people": []}
+    assert len(compact_json(violation_bomb_doc)) <= 6_000
+    violation_result = await service.score(
+        task=violation_bomb_task,
+        response=Response(output=violation_bomb_doc),
+        scoring_contract=F1_DEEP_SCORING_VERSION,
+    )
+    assert provider.calls == 0
+    assert isinstance(violation_result, miner_task_scoring.EvaluationScoringResult)
+    assert violation_result.score_breakdown.total_score == 0.0
+    assert violation_result.score_breakdown.f1_score == 0.0
+    assert violation_result.score_breakdown.f1_score_evidence is not None
+    assert [c.component_id for c in violation_result.score_breakdown.f1_score_evidence.excessive_components] == [
+        "projection_expansion_limit_exceeded"
+    ]

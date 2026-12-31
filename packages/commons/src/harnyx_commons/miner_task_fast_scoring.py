@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -22,6 +22,19 @@ from harnyx_commons.domain.miner_task import (
 )
 from harnyx_commons.llm.json_utils import pydantic_postprocessor
 from harnyx_commons.llm.schema import LlmResponse, PostprocessRecovery, PostprocessResult
+from harnyx_commons.structured_output_projection import (
+    FkIntegrityViolation,
+    ProjectionExpansionLimitError,
+    ProjectionSpecError,
+    canonicalize_fk_violations,
+    project_document_for_f1,
+)
+from harnyx_miner_sdk.json_types import JsonValue
+from harnyx_miner_sdk.structured_output import (
+    compact_json,
+    validate_output_against_schema,
+    validate_output_schema,
+)
 
 FAST_SCORING_VERSION = "deepsearchqa-f1-v1"
 FAST_RUBRIC_SLOT_POLICY_VERSION = "exact-ordered-c1-ck-v1"
@@ -378,9 +391,7 @@ def merge_hydrated_reference_note(
         header = raw_header
         assert header is not None
         if len(header) > max_length:
-            raise ValueError(
-                f"author rubric header ({len(header)} chars) exceeds maximum length of {max_length}"
-            )
+            raise ValueError(f"author rubric header ({len(header)} chars) exceeds maximum length of {max_length}")
         if candidate_note is None or not candidate_note.strip():
             return header
         line_sep = "\r\n\n" if header.endswith("\r") else "\n\n"
@@ -440,12 +451,8 @@ class FastJudgeAssessment(BaseModel):
 
     @model_validator(mode="after")
     def _validate_component_identities(self) -> FastJudgeAssessment:
-        expected_ids = _normalized_component_ids(
-            component.component_id for component in self.expected_components
-        )
-        excessive_ids = _normalized_component_ids(
-            component.component_id for component in self.excessive_components
-        )
+        expected_ids = _normalized_component_ids(component.component_id for component in self.expected_components)
+        excessive_ids = _normalized_component_ids(component.component_id for component in self.excessive_components)
         if len(expected_ids) != len(set(expected_ids)):
             raise ValueError("expected component identities must be unique")
         if len(excessive_ids) != len(set(excessive_ids)):
@@ -460,6 +467,7 @@ class FastJudgeMessages:
     system_prompt: str
     user_prompt: str
     expected_component_ids: tuple[str, ...] = ()
+    fk_violations: tuple[FkIntegrityViolation, ...] = ()
 
 
 def extract_reference_rubric_and_note(
@@ -530,6 +538,13 @@ def public_reference_answer(reference_answer: ReferenceAnswer | PublicReferenceA
     )
 
 
+def _parse_structured_document(raw_text: str, *, label: str) -> JsonValue:
+    try:
+        return cast(JsonValue, json.loads(raw_text))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} must be valid JSON matching output_schema: {exc}") from exc
+
+
 def build_fast_judge_messages(
     *,
     query: Query,
@@ -543,14 +558,54 @@ def build_fast_judge_messages(
         reference_answer,
         allow_legacy_note_fallback=allow_legacy_reference_note_fallback,
     )
-    expected_component_ids = tuple(
-        f"c{index}" for index in range(1, len(rubric_components) + 1)
+    projection_spec = (
+        reference_answer.rubric.projection_spec
+        if isinstance(reference_answer, ReferenceAnswer) and reference_answer.rubric is not None
+        else None
     )
+    expected_component_ids = tuple(f"c{index}" for index in range(1, len(rubric_components) + 1))
+    rendered_reference_answer = reference_answer.text
+    rendered_miner_answer = miner_response.answer_text
+    rendered_reference_note = reference_note
+    output_contract = query.output_schema
+    fk_violations: tuple[FkIntegrityViolation, ...] = ()
+
+    if query.output_schema is not None and projection_spec is not None:
+        validate_output_schema(query.output_schema)
+        ref_document = _parse_structured_document(reference_answer.text, label="reference_answer")
+        validate_output_against_schema(ref_document, query.output_schema)
+        miner_document: JsonValue = (
+            miner_response.output
+            if "output" in miner_response.model_fields_set
+            else _parse_structured_document(miner_response.answer_text, label="miner_response")
+        )
+        validate_output_against_schema(miner_document, query.output_schema)
+
+        try:
+            projected_reference = project_document_for_f1(
+                ref_document,
+                projection_spec,
+                require_reference_integrity=True,
+            )
+        except ProjectionExpansionLimitError as exc:
+            raise ProjectionSpecError(f"reference answer projection exceeded expansion limit: {exc}") from exc
+        projected_miner = project_document_for_f1(
+            miner_document,
+            projection_spec,
+            require_reference_integrity=False,
+        )
+        output_contract = None
+        rendered_reference_answer = compact_json(projected_reference.projected_for_judge)
+        rendered_miner_answer = compact_json(projected_miner.projected_for_judge)
+        if rubric_scope is not None:
+            rendered_reference_note = None
+        fk_violations = projected_miner.fk_violations
+
     payload: dict[str, object] = {
         "query": query.text,
-        "reference_answer": reference_answer.text,
-        "reference_note": reference_note,
-        "miner_answer": miner_response.answer_text,
+        "reference_answer": rendered_reference_answer,
+        "reference_note": rendered_reference_note,
+        "miner_answer": rendered_miner_answer,
     }
     if rubric_components:
         payload["author_rubric_components"] = [
@@ -563,12 +618,13 @@ def build_fast_judge_messages(
         ]
     if rubric_scope is not None:
         payload["author_scope"] = rubric_scope
-    if query.output_schema is not None:
-        payload["output_contract"] = query.output_schema
+    if output_contract is not None:
+        payload["output_contract"] = output_contract
     return FastJudgeMessages(
         system_prompt=FAST_JUDGE_SYSTEM_PROMPT,
         user_prompt="Payload:\n" + _escape_isolated_surrogates(json.dumps(payload, ensure_ascii=False, indent=2)),
         expected_component_ids=expected_component_ids,
+        fk_violations=fk_violations,
     )
 
 
@@ -583,9 +639,7 @@ def validate_fast_judge_assessment(
     required = list(expected_component_ids)
     actual = [component.component_id for component in assessment.expected_components]
     if actual != required:
-        raise ValueError(
-            f"expected_components must match exact ordered rubric component IDs {required}; got {actual}"
-        )
+        raise ValueError(f"expected_components must match exact ordered rubric component IDs {required}; got {actual}")
     return assessment
 
 
@@ -663,10 +717,62 @@ def _project_wrong_component_ids(
     return tuple(projected)
 
 
+def _project_fk_violation_ids(
+    fk_violations: Sequence[FkIntegrityViolation],
+    *,
+    incorrect_attempted_component_keys: Iterable[str],
+    expected_id_keys: frozenset[str],
+    judge_excessive_keys: frozenset[str],
+    projected_wrong_keys: frozenset[str],
+) -> tuple[FastScoreExcessiveComponent, ...]:
+    """Project typed FK integrity violations into disjoint excessive IDs with strict 1-to-1 wrong-slot suppression."""
+    if not fk_violations:
+        return ()
+    sorted_violations = canonicalize_fk_violations(fk_violations)
+    unconsumed_wrong_slots = set(incorrect_attempted_component_keys)
+
+    pending_bases: list[str] = []
+    for violation in sorted_violations:
+        if violation.linked_component_id is not None:
+            linked_key = violation.linked_component_id.strip().casefold()
+            if linked_key in unconsumed_wrong_slots:
+                unconsumed_wrong_slots.remove(linked_key)
+                continue
+        pending_bases.append(
+            f"{violation.kind}:j{violation.join_index}:{violation.type_tag}:{violation.raw_id}".strip()
+        )
+
+    occupied_keys = expected_id_keys | judge_excessive_keys | projected_wrong_keys
+    reserved_base_keys = frozenset(base.casefold() for base in pending_bases)
+    allocated_keys: set[str] = set()
+    projected: list[FastScoreExcessiveComponent] = []
+    for base in pending_bases:
+        base_key = base.casefold()
+        if base_key not in occupied_keys and base_key not in allocated_keys:
+            projected_id = base
+        else:
+            suffix = 2
+            while True:
+                candidate = f"{base}#{suffix}"
+                candidate_key = candidate.casefold()
+                if (
+                    candidate_key not in occupied_keys
+                    and candidate_key not in reserved_base_keys
+                    and candidate_key not in allocated_keys
+                ):
+                    projected_id = candidate
+                    break
+                suffix += 1
+        projected.append(FastScoreExcessiveComponent(component_id=projected_id))
+        allocated_keys.add(projected_id.casefold())
+    return tuple(projected)
+
+
 def build_fast_score_evidence(
     assessment: FastJudgeAssessment,
     *,
     expected_component_ids: Sequence[str] = (),
+    fk_violations: Sequence[FkIntegrityViolation] = (),
 ) -> FastScoreEvidence:
     """Retain a wire-compatible judgment with deterministic precision and recall."""
     validated = validate_fast_judge_assessment(
@@ -682,8 +788,7 @@ def build_fast_score_evidence(
     )
     expected_id_keys = frozenset(component.component_id.strip().casefold() for component in expected_components)
     judge_excessive = tuple(
-        FastScoreExcessiveComponent(component_id=excessive.component_id)
-        for excessive in validated.excessive_components
+        FastScoreExcessiveComponent(component_id=excessive.component_id) for excessive in validated.excessive_components
     )
     judge_excessive_keys = frozenset(excessive.component_id.strip().casefold() for excessive in judge_excessive)
     projected_wrong = _project_wrong_component_ids(
@@ -691,7 +796,20 @@ def build_fast_score_evidence(
         expected_id_keys=expected_id_keys,
         judge_excessive_keys=judge_excessive_keys,
     )
-    excessive_components = judge_excessive + projected_wrong
+    projected_wrong_keys = frozenset(item.component_id.strip().casefold() for item in projected_wrong)
+    incorrect_attempted_keys = tuple(
+        component.component_id.strip().casefold()
+        for component in validated.expected_components
+        if component.status == "incorrect_attempted"
+    )
+    projected_fk = _project_fk_violation_ids(
+        fk_violations,
+        incorrect_attempted_component_keys=incorrect_attempted_keys,
+        expected_id_keys=expected_id_keys,
+        judge_excessive_keys=judge_excessive_keys,
+        projected_wrong_keys=projected_wrong_keys,
+    )
+    excessive_components = judge_excessive + projected_wrong + projected_fk
     correct = sum(component.is_correct for component in expected_components)
     precision = 0.0 if correct == 0 else correct / (correct + len(excessive_components))
     recall = correct / len(expected_components)
@@ -703,16 +821,42 @@ def build_fast_score_evidence(
     )
 
 
+def build_expansion_limit_fast_score_evidence(
+    *,
+    expected_component_ids: Sequence[str] = (),
+) -> FastScoreEvidence:
+    """Build deterministic 0.0 F1 evidence when an untrusted miner answer triggers projection expansion limit."""
+    expected_ids = tuple(expected_component_ids) or ("projection_expansion_limit",)
+    expected_components = tuple(
+        FastScoreExpectedComponent(component_id=component_id, is_correct=False) for component_id in expected_ids
+    )
+    expected_keys = frozenset(component.component_id.strip().casefold() for component in expected_components)
+    base_excessive = "projection_expansion_limit_exceeded"
+    excessive_id = base_excessive
+    suffix = 2
+    while excessive_id.casefold() in expected_keys:
+        excessive_id = f"{base_excessive}#{suffix}"
+        suffix += 1
+    return FastScoreEvidence(
+        expected_components=expected_components,
+        excessive_components=(FastScoreExcessiveComponent(component_id=excessive_id),),
+        precision=0.0,
+        recall=0.0,
+    )
+
+
 def calculate_fast_f1(
     assessment: FastJudgeAssessment,
     *,
     expected_component_ids: Sequence[str] = (),
+    fk_violations: Sequence[FkIntegrityViolation] = (),
 ) -> float:
     """Compute DeepSearchQA-style component F1 from a validated judgment."""
 
     return build_fast_score_evidence(
         assessment,
         expected_component_ids=expected_component_ids,
+        fk_violations=fk_violations,
     ).computed_f1
 
 
@@ -734,6 +878,7 @@ __all__ = [
     "FastJudgeAssessment",
     "FastJudgeMessages",
     "ParsedReferenceNote",
+    "build_expansion_limit_fast_score_evidence",
     "build_fast_judge_messages",
     "build_fast_score_evidence",
     "calculate_fast_f1",

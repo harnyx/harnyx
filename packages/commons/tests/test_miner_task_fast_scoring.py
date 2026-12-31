@@ -452,9 +452,7 @@ def test_fast_judge_prompt_and_scoring_ignore_inline_citation_markers_in_excessi
     messages = build_fast_judge_messages(
         query=Query(text="Name the three artists.", fast=True),
         reference_answer=ReferenceAnswer(text="Arp, Picabia, Ribemont-Dessaignes", note=note),
-        miner_response=Response(
-            text="Arp [[1]][[2]], Picabia [[3]][[4]], Ribemont-Dessaignes [[5]][[6]]"
-        ),
+        miner_response=Response(text="Arp [[1]][[2]], Picabia [[3]][[4]], Ribemont-Dessaignes [[5]][[6]]"),
     )
 
     prompt = messages.system_prompt
@@ -486,9 +484,7 @@ def test_fast_judge_prompt_and_scoring_ignore_inline_citation_markers_in_excessi
 
 def test_reference_answer_rubric_strict_json_coercion_validation_and_omission() -> None:
     """ReferenceAnswerRubric enforces strict JSON list->tuple coercion, bounds, non-emptiness, and exclude_if."""
-    rubric = ReferenceAnswerRubric.model_validate(
-        {"answer_components": [" Alpha ", "Beta"], "scope": " exact names "}
-    )
+    rubric = ReferenceAnswerRubric.model_validate({"answer_components": [" Alpha ", "Beta"], "scope": " exact names "})
     assert rubric == ReferenceAnswerRubric(answer_components=("Alpha", "Beta"), scope="exact names")
     assert rubric.model_dump(mode="json") == {
         "answer_components": ["Alpha", "Beta"],
@@ -684,9 +680,7 @@ def test_build_fast_judge_messages_escapes_isolated_surrogates_and_preserves_uni
     assert req.content
     parsed_payload = json.loads(messages.user_prompt.removeprefix("Payload:\n"))
     assert parsed_payload["reference_note"] == unicode_control
-    assert parsed_payload["author_rubric_components"] == [
-        {"component_id": "c1", "requirement": unicode_control}
-    ]
+    assert parsed_payload["author_rubric_components"] == [{"component_id": "c1", "requirement": unicode_control}]
 
 
 def test_build_fast_judge_messages_omits_miner_note_identically_across_modes_while_pairwise_keeps_raw() -> None:
@@ -780,11 +774,556 @@ def test_merge_hydrated_reference_note_preserves_trailing_cr_before_eof_and_crlf
     for source in (raw_eof, raw_crlf):
         assert merge_hydrated_reference_note(source, None) == raw_eof
         merged = merge_hydrated_reference_note(source, "Endpoint note.")
-        assert merged == f'{raw_eof}\r\n\n---\nSupplementary reference note:\nEndpoint note.'
+        assert merged == f"{raw_eof}\r\n\n---\nSupplementary reference note:\nEndpoint note."
         assert merge_hydrated_reference_note(merged, "Endpoint note.") == merged
         parsed = parse_reference_note(merged)
         assert parsed.author_scope == "가\x00"
         assert parsed.supplementary_note == "Endpoint note."
+
+
+def test_typed_fk_penalties_cover_all_five_mandatory_regressions() -> None:
+    """Cover mixed-type keys, opaque short IDs, mixed order-independence, linked wrong slot 1-to-1, and collisions."""
+    from harnyx_commons.structured_output_projection import FkIntegrityViolation
+
+    two_correct = FastJudgeAssessment.model_validate(
+        {
+            "expected_components": [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+            ],
+            "excessive_components": [],
+        }
+    )
+
+    # (a) Mixed-type keys: int 1 vs str "1" under same join -> 2 distinct penalties
+    v_int_1 = FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="int", raw_id=1)
+    v_str_1 = FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="str", raw_id="1")
+    ev_mixed_types = build_fast_score_evidence(
+        two_correct,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_str_1, v_int_1),
+    )
+    assert [item.component_id for item in ev_mixed_types.excessive_components] == [
+        "fk_unresolved:j0:int:1",
+        "fk_unresolved:j0:str:1",
+    ]
+    assert ev_mixed_types.precision == pytest.approx(0.5)
+    assert ev_mixed_types.recall == pytest.approx(1.0)
+    assert ev_mixed_types.computed_f1 == pytest.approx(round(2 / 3, 6))
+
+    # (b) Opaque short ID "1" vs unrelated judge excessive "excessive_1" -> 2 penalties, zero regex collision
+    with_excessive_1 = FastJudgeAssessment.model_validate(
+        {
+            "expected_components": [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+            ],
+            "excessive_components": [{"component_id": "excessive_1"}],
+        }
+    )
+    ev_short_id = build_fast_score_evidence(
+        with_excessive_1,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_str_1,),
+    )
+    assert [item.component_id for item in ev_short_id.excessive_components] == [
+        "excessive_1",
+        "fk_unresolved:j0:str:1",
+    ]
+    assert ev_short_id.precision == pytest.approx(0.5)
+    assert ev_short_id.computed_f1 == pytest.approx(round(2 / 3, 6))
+
+    # (c) Mixed distinct errors (p1 duplicate + p999 dangling) -> 2 penalties order-independent,
+    #     unrelated excess never masked
+    v_dup_p1 = FkIntegrityViolation(kind="fk_duplicate", join_index=0, type_tag="str", raw_id="p1")
+    v_unres_p999 = FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="str", raw_id="p999")
+    ev_fwd = build_fast_score_evidence(
+        two_correct,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_dup_p1, v_unres_p999),
+    )
+    ev_rev = build_fast_score_evidence(
+        two_correct,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_unres_p999, v_dup_p1),
+    )
+    assert ev_fwd == ev_rev
+    assert [item.component_id for item in ev_fwd.excessive_components] == [
+        "fk_duplicate:j0:str:p1",
+        "fk_unresolved:j0:str:p999",
+    ]
+    with_unrelated_excess = FastJudgeAssessment.model_validate(
+        {
+            "expected_components": [
+                {"component_id": "c1", "status": "correct"},
+                {"component_id": "c2", "status": "correct"},
+            ],
+            "excessive_components": [{"component_id": "extra_fake_person"}],
+        }
+    )
+    ev_unrelated = build_fast_score_evidence(
+        with_unrelated_excess,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_unres_p999, v_dup_p1),
+    )
+    assert [item.component_id for item in ev_unrelated.excessive_components] == [
+        "extra_fake_person",
+        "fk_duplicate:j0:str:p1",
+        "fk_unresolved:j0:str:p999",
+    ]
+
+    # (d) Explicit linked_component_id redirected wrong slot counted once (strict 1-to-1 consumption)
+    c1_wrong_c2_ok = FastJudgeAssessment.model_validate(
+        {
+            "expected_components": [
+                {"component_id": "c1", "status": "incorrect_attempted"},
+                {"component_id": "c2", "status": "correct"},
+            ],
+            "excessive_components": [],
+        }
+    )
+    v_linked_c1 = FkIntegrityViolation(
+        kind="fk_unresolved",
+        join_index=0,
+        type_tag="str",
+        raw_id="p999",
+        linked_component_id="c1",
+    )
+    ev_linked_once = build_fast_score_evidence(
+        c1_wrong_c2_ok,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_linked_c1,),
+    )
+    assert [item.component_id for item in ev_linked_once.excessive_components] == ["wrong:c1"]
+    assert ev_linked_once.computed_f1 == pytest.approx(0.5)
+
+    # A second violation linked to the same already-consumed wrong:c1 slot is NOT suppressed (strict 1-to-1)
+    v_second_linked_c1 = FkIntegrityViolation(
+        kind="fk_duplicate",
+        join_index=0,
+        type_tag="str",
+        raw_id="p1",
+        linked_component_id="c1",
+    )
+    ev_two_linked_same = build_fast_score_evidence(
+        c1_wrong_c2_ok,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_linked_c1, v_second_linked_c1),
+    )
+    assert [item.component_id for item in ev_two_linked_same.excessive_components] == [
+        "wrong:c1",
+        "fk_unresolved:j0:str:p999",
+    ]
+    assert ev_two_linked_same.computed_f1 == pytest.approx(0.4)
+
+    # Unlinked violation alongside wrong:c1 counts BOTH (2 penalties, F1 = 0.4)
+    ev_unlinked = build_fast_score_evidence(
+        c1_wrong_c2_ok,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_unres_p999,),
+    )
+    assert [item.component_id for item in ev_unlinked.excessive_components] == [
+        "wrong:c1",
+        "fk_unresolved:j0:str:p999",
+    ]
+    assert ev_unlinked.computed_f1 == pytest.approx(0.4)
+
+    # Violation linked to a correct or omitted component is NOT suppressed
+    v_linked_correct = FkIntegrityViolation(
+        kind="fk_unresolved",
+        join_index=0,
+        type_tag="str",
+        raw_id="p999",
+        linked_component_id="c2",
+    )
+    ev_linked_correct = build_fast_score_evidence(
+        c1_wrong_c2_ok,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_linked_correct,),
+    )
+    assert [item.component_id for item in ev_linked_correct.excessive_components] == [
+        "wrong:c1",
+        "fk_unresolved:j0:str:p999",
+    ]
+
+    # Disambiguation (#2) when canonical FK ID collides case-insensitively with another FK ID or judge excessive
+    v_lower_a = FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="str", raw_id="a")
+    v_upper_a = FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="str", raw_id="A")
+    ev_case_collision = build_fast_score_evidence(
+        two_correct,
+        expected_component_ids=("c1", "c2"),
+        fk_violations=(v_lower_a, v_upper_a),
+    )
+    assert [item.component_id for item in ev_case_collision.excessive_components] == [
+        "fk_unresolved:j0:str:A",
+        "fk_unresolved:j0:str:a#2",
+    ]
+
+
+def test_projection_spec_wire_identity_bounds_consumers_and_contract_scenarios() -> None:
+    """Verify wire byte-identity, bounds/NUL rejection, consumer stripping, and all contract scenarios."""
+    from uuid import uuid4
+
+    from harnyx_commons.application.miner_response_hydration import (
+        MinerResponseSchemaError,
+        hydrate_miner_response_payload,
+    )
+    from harnyx_commons.domain.miner_task import (
+        AnswerCitation,
+        CitationExcerpt,
+        MinerTask,
+        MinerTaskExecutionInput,
+        PublicReferenceAnswer,
+    )
+    from harnyx_commons.miner_task_fast_scoring import (
+        public_reference_answer,
+        resolve_reference_rubric_and_note,
+    )
+    from harnyx_commons.miner_task_scoring import _build_pairwise_judge_payload
+    from harnyx_commons.structured_output_projection import (
+        LocalIdJoinSpec,
+        ProjectionSpecError,
+        StructuredOutputProjectionSpec,
+    )
+    from harnyx_miner_sdk.structured_output import compact_json
+
+    # 1. exclude_if=None wire byte-identity & round-trip with projection_spec
+    rubric_without_spec = ReferenceAnswerRubric(answer_components=("Ada",), scope="Exact name.")
+    assert rubric_without_spec.model_dump(mode="json") == {
+        "answer_components": ["Ada"],
+        "scope": "Exact name.",
+    }
+    assert "projection_spec" not in rubric_without_spec.model_dump_json()
+
+    spec = StructuredOutputProjectionSpec(
+        local_id_joins=(
+            LocalIdJoinSpec(
+                source_id_path="$.screenwriter_person_ids[*]",
+                lookup_collection_path="$.people[*]",
+                lookup_id_field="person_id",
+                lookup_extract_fields=("display_name",),
+                label="selected_people",
+            ),
+        ),
+        rationale="Bind membership through screenwriter_person_ids.",
+    )
+    rubric_with_spec = ReferenceAnswerRubric(
+        answer_components=("Ada Lovelace", "Grace Hopper"),
+        scope="Return the two screenwriters from the 1945 Festival Archive roster.",
+        projection_spec=spec,
+    )
+    dumped = rubric_with_spec.model_dump(mode="json")
+    assert dumped["projection_spec"]["version"] == "v1"
+    assert ReferenceAnswerRubric.model_validate(dumped) == rubric_with_spec
+
+    # 2. MAX_REFERENCE_RUBRIC_CHARS and PostgreSQL-unsafe char checks cover projection_spec
+    with pytest.raises(ValidationError, match="PostgreSQL-unsafe"):
+        ReferenceAnswerRubric(
+            answer_components=("A",),
+            projection_spec=StructuredOutputProjectionSpec(target_paths=("$.a\x00b",)),
+        )
+    with pytest.raises(ValidationError):
+        ReferenceAnswerRubric(
+            answer_components=("A",),
+            projection_spec=StructuredOutputProjectionSpec(
+                target_paths=("$.a",),
+                rationale="bad\ud800surrogate",
+            ),
+        )
+    with pytest.raises(ValidationError, match="exceeds maximum length"):
+        ReferenceAnswerRubric(
+            answer_components=("A",),
+            projection_spec=StructuredOutputProjectionSpec(
+                target_paths=("$.a",),
+                rationale="r" * MAX_REFERENCE_RUBRIC_CHARS,
+            ),
+        )
+
+    # 3. Consumer isolation: Query, MinerTaskExecutionInput, PublicReferenceAnswer never carry projection_spec;
+    #    resolve_reference_rubric_and_note (used by reference_selection_repository) preserves it.
+    assert "projection_spec" not in Query.model_fields
+    assert "projection_spec" not in MinerTaskExecutionInput.model_fields
+    assert "projection_spec" not in PublicReferenceAnswer.model_fields
+    assert "rubric" not in PublicReferenceAnswer.model_fields
+
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["screenwriter_person_ids", "people", "audit_narrative"],
+        "additionalProperties": False,
+        "properties": {
+            "screenwriter_person_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "people": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["person_id", "display_name", "bio_evidence"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "person_id": {"type": "string", "minLength": 1},
+                        "display_name": {"type": "string", "minLength": 1},
+                        "bio_evidence": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
+            "audit_narrative": {"type": "string", "minLength": 1},
+        },
+    }
+    ref_doc = {
+        "screenwriter_person_ids": ["p1", "p2"],
+        "people": [
+            {"person_id": "p1", "display_name": "Ada Lovelace", "bio_evidence": "Long ref bio 1."},
+            {"person_id": "p2", "display_name": "Grace Hopper", "bio_evidence": "Long ref bio 2."},
+            {"person_id": "p3", "display_name": "Unselected Person", "bio_evidence": "Distractor."},
+        ],
+        "audit_narrative": "Reference narrative excluded from Fast F1.",
+    }
+    miner_doc = {
+        "screenwriter_person_ids": ["m1", "m2"],
+        "people": [
+            {"person_id": "m1", "display_name": "Ada Lovelace", "bio_evidence": "Miner bio 1."},
+            {"person_id": "m2", "display_name": "Grace Hopper", "bio_evidence": "Miner bio 2."},
+            {"person_id": "m3", "display_name": "Miner Distractor", "bio_evidence": "Distractor."},
+        ],
+        "audit_narrative": "Miner auxiliary narrative kept for Deep Pairwise.",
+    }
+    cit = AnswerCitation(
+        url="https://example.org/archive",
+        title="Archive",
+        excerpts=(CitationExcerpt(start=0, end=12, text="Ada & Grace."),),
+    )
+    query = Query(text="Name the two selected screenwriters.", output_schema=schema, fast=True)
+    ref_ans = ReferenceAnswer(
+        text=compact_json(ref_doc),
+        note="Complete deep-research reference report [[1]].",
+        citations=(cit,),
+        rubric=rubric_with_spec,
+    )
+    miner_resp = Response(output=miner_doc, note="Complete miner note [[1]].", citations=(cit,))
+    task = MinerTask(task_id=uuid4(), query=query, reference_answer=ref_ans)
+    exec_input = MinerTaskExecutionInput(
+        task_id=task.task_id,
+        query=task.query,
+        budget_usd=task.budget_usd,
+        timeout_seconds=task.timeout_seconds,
+    )
+    assert "projection_spec" not in exec_input.model_dump_json()
+
+    pub_ref = public_reference_answer(ref_ans)
+    assert "projection_spec" not in pub_ref.model_dump_json()
+    assert pub_ref.note == ref_ans.note
+
+    resolved_rubric, resolved_note = resolve_reference_rubric_and_note(ref_ans)
+    assert resolved_rubric == rubric_with_spec
+    assert resolved_rubric is not None
+    assert resolved_rubric.projection_spec == spec
+    assert resolved_note == ref_ans.note
+
+    # 4. Contract 1: Fresh structured round-trip — Fast F1 projected vs Deep Pairwise untouched
+    msgs = build_fast_judge_messages(query=query, reference_answer=ref_ans, miner_response=miner_resp)
+    fast_payload = json.loads(msgs.user_prompt.removeprefix("Payload:\n"))
+    assert msgs.system_prompt == FAST_JUDGE_SYSTEM_PROMPT
+    assert msgs.expected_component_ids == ("c1", "c2")
+    assert msgs.fk_violations == ()
+    assert fast_payload["reference_note"] is None
+    assert fast_payload["author_scope"] == rubric_with_spec.scope
+    assert "audit_narrative" not in fast_payload["reference_answer"]
+    assert "Unselected Person" not in fast_payload["reference_answer"]
+    assert "Miner Distractor" not in fast_payload["miner_answer"]
+    assert "output_contract" not in fast_payload
+
+    pw_payload = _build_pairwise_judge_payload(query=query, first_answer=ref_ans, second_answer=miner_resp)
+    assert pw_payload["output_contract"] == schema
+    first_pw, second_pw = pw_payload["answers"]
+    assert isinstance(first_pw, dict) and isinstance(second_pw, dict)
+    assert first_pw["answer_text"] == compact_json(ref_doc)
+    assert first_pw["note"] == ref_ans.note
+    assert second_pw["answer_text"] == compact_json(miner_doc)
+    assert second_pw["note"] == miner_resp.note
+
+    # 5. Do-Not-Port guard: never drop reference_note when rubric.scope (enriched_author_scope) is None
+    ref_without_scope = ReferenceAnswer(
+        text=compact_json(ref_doc),
+        note="Keep note when enriched_author_scope is absent.",
+        rubric=ReferenceAnswerRubric(
+            answer_components=("Ada Lovelace", "Grace Hopper"),
+            scope=None,
+            projection_spec=spec,
+        ),
+    )
+    msgs_no_scope = build_fast_judge_messages(
+        query=query,
+        reference_answer=ref_without_scope,
+        miner_response=miner_resp,
+    )
+    payload_no_scope = json.loads(msgs_no_scope.user_prompt.removeprefix("Payload:\n"))
+    assert payload_no_scope["reference_note"] == "Keep note when enriched_author_scope is absent."
+
+    # 6. Contract 2: Legacy Format 3 header preservation (rubric=None -> projection_spec=None)
+    legacy_note = format_author_reference_note(
+        answer_components=("Ada Lovelace", "Grace Hopper"),
+        scope="Exact canonical titles from the 1945 register.",
+        supplementary_note="Supplementary report kept for legacy Format 3.",
+    )
+    legacy_ref = ReferenceAnswer(text=compact_json(ref_doc), note=legacy_note, rubric=None)
+    msgs_legacy = build_fast_judge_messages(query=query, reference_answer=legacy_ref, miner_response=miner_resp)
+    payload_legacy = json.loads(msgs_legacy.user_prompt.removeprefix("Payload:\n"))
+    assert msgs_legacy.expected_component_ids == ("c1", "c2")
+    assert payload_legacy["author_scope"] == "Exact canonical titles from the 1945 register."
+    assert payload_legacy["reference_note"] == "Supplementary report kept for legacy Format 3."
+    assert payload_legacy["output_contract"] == schema
+
+    # 7. Contract 3: Plain-text invariance (output_schema=None bypasses projection even with projection_spec)
+    plain_query = Query(text="What year did X happen?", output_schema=None, fast=True)
+    plain_ref = ReferenceAnswer(
+        text="1912",
+        note="Supporting plain-text note.",
+        rubric=ReferenceAnswerRubric(
+            answer_components=("1912",),
+            scope="Calendar year.",
+            projection_spec=spec,
+        ),
+    )
+    plain_msgs = build_fast_judge_messages(
+        query=plain_query,
+        reference_answer=plain_ref,
+        miner_response=Response(text="It happened in 1912."),
+    )
+    plain_payload = json.loads(plain_msgs.user_prompt.removeprefix("Payload:\n"))
+    assert "output_contract" not in plain_payload
+    assert plain_payload["reference_answer"] == "1912"
+    assert plain_payload["miner_answer"] == "It happened in 1912."
+    assert plain_payload["reference_note"] == "Supporting plain-text note."
+
+    # 8. Contract 4: Fail-closed ProjectionSpecError (zero silent fallback to full JSON)
+    broken_specs = (
+        StructuredOutputProjectionSpec(),
+        StructuredOutputProjectionSpec(target_paths=("$..display_name",)),
+        StructuredOutputProjectionSpec(target_paths=("$.does_not_exist[*].name",)),
+        StructuredOutputProjectionSpec(
+            local_id_joins=(
+                LocalIdJoinSpec(
+                    source_id_path="$.screenwriter_person_ids[*]",
+                    lookup_collection_path="$.people[*]",
+                    lookup_id_field="nonexistent_id",
+                    lookup_extract_fields=("display_name",),
+                ),
+            )
+        ),
+    )
+    for bad_spec in broken_specs:
+        bad_ref = ReferenceAnswer(
+            text=compact_json(ref_doc),
+            note="Note",
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Ada Lovelace",),
+                scope="Exact names.",
+                projection_spec=bad_spec,
+            ),
+        )
+        with pytest.raises(ProjectionSpecError):
+            build_fast_judge_messages(query=query, reference_answer=bad_ref, miner_response=miner_resp)
+
+    # 9. Ordering Invariant 1: Full Draft 2020-12 schema validation runs BEFORE projection
+    invalid_miner_doc = {
+        "screenwriter_person_ids": ["m1", "m2"],
+        "people": [
+            {"person_id": "m1", "display_name": "Ada Lovelace", "bio_evidence": "Bio 1."},
+            {"person_id": "m2", "display_name": "Grace Hopper", "bio_evidence": "Bio 2."},
+        ],
+        # Missing required 'audit_narrative' (would be pruned by projection, but MUST fail full schema validation!)
+    }
+    with pytest.raises(MinerResponseSchemaError):
+        hydrate_miner_response_payload(
+            {"output": invalid_miner_doc},
+            query=query,
+            session_id=uuid4(),
+            receipt_log=None,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="does not match output schema"):
+        build_fast_judge_messages(
+            query=query,
+            reference_answer=ref_ans,
+            miner_response=Response(output=invalid_miner_doc),
+        )
+
+
+def test_build_fast_judge_messages_miner_projection_never_crashes_on_permissive_schema_edge_cases() -> None:
+    """Permissive schemas with non-dict miner roots, non-dict lookup entities, or unhashable IDs never crash."""
+    from harnyx_commons.structured_output_projection import (
+        FkIntegrityViolation,
+        LocalIdJoinSpec,
+        ProjectionSpecError,
+        StructuredOutputProjectionSpec,
+    )
+    from harnyx_miner_sdk.structured_output import compact_json
+
+    permissive_schema: dict[str, object] = {"$schema": "https://json-schema.org/draft/2020-12/schema"}
+    map_join_spec = StructuredOutputProjectionSpec(
+        local_id_joins=(
+            LocalIdJoinSpec(
+                source_id_path="$.ids[*]",
+                lookup_collection_path="$.items.*",
+                lookup_id_field="$key",
+                lookup_extract_fields=("name",),
+                label="items",
+            ),
+        )
+    )
+    ref_doc = {"ids": ["k1"], "items": {"k1": {"name": "Ada"}}}
+    ref = ReferenceAnswer(
+        text=compact_json(ref_doc),
+        note="Note",
+        rubric=ReferenceAnswerRubric(
+            answer_components=("Ada",),
+            scope="Exact.",
+            projection_spec=map_join_spec,
+        ),
+    )
+    query = Query(text="Who?", output_schema=permissive_schema, fast=True)
+
+    # Non-dict miner roots return clean empty miner projection without raising ProjectionSpecError.
+    for miner_val in ([], 1, None, "str"):
+        msgs = build_fast_judge_messages(query=query, reference_answer=ref, miner_response=Response(output=miner_val))
+        payload = json.loads(msgs.user_prompt.removeprefix("Payload:\n"))
+        assert "output_contract" not in payload
+        assert json.loads(payload["miner_answer"]) == {}
+        assert msgs.fk_violations == ()
+
+    # Non-dict lookup entity in miner $key map records fk_unresolved cleanly without crashing.
+    bad_lookup_msgs = build_fast_judge_messages(
+        query=query,
+        reference_answer=ref,
+        miner_response=Response(output={"ids": ["k1"], "items": {"k1": None}}),
+    )
+    assert bad_lookup_msgs.fk_violations == (
+        FkIntegrityViolation(kind="fk_unresolved", join_index=0, type_tag="str", raw_id="k1"),
+    )
+
+    # Unhashable list/dict source IDs in miner never raise TypeError/ProjectionSpecError.
+    unhashable_msgs = build_fast_judge_messages(
+        query=query,
+        reference_answer=ref,
+        miner_response=Response(output={"ids": [{"bad": 1}, [["nested"]], "k1"], "items": {"k1": {"name": "Ada"}}}),
+    )
+    assert unhashable_msgs.fk_violations == ()
+    assert json.loads(json.loads(unhashable_msgs.user_prompt.removeprefix("Payload:\n"))["miner_answer"]) == {
+        "_resolved_items": [{"_source_id": "k1", "name": "Ada"}]
+    }
+
+    # Reference non-dict root or non-dict lookup entity still fails closed with ProjectionSpecError.
+    for bad_ref_doc in ([], {"ids": ["k1"], "items": {"k1": None}}):
+        bad_ref = ReferenceAnswer(
+            text=compact_json(bad_ref_doc),
+            note="Note",
+            rubric=ReferenceAnswerRubric(
+                answer_components=("Ada",),
+                scope="Exact.",
+                projection_spec=map_join_spec,
+            ),
+        )
+        with pytest.raises(ProjectionSpecError):
+            build_fast_judge_messages(query=query, reference_answer=bad_ref, miner_response=Response(output=ref_doc))
 
 
 def test_fast_judge_rule4_preserves_original_protections_and_enforces_individual_enumeration() -> None:
